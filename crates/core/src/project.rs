@@ -18,6 +18,10 @@ pub enum LayerKind {
     Ellipse { size: Property<Vec2> },
     /// A bezier path (animatable), filled with the layer colour.
     Path { path: Property<BezierPath> },
+    /// An image file (PNG/JPEG path; desktop MVP — bundled assets come with the
+    /// Android AssetStore), drawn into this animatable size, centred on local (0,0).
+    /// The layer colour is ignored for image layers.
+    Image { asset: String, size: Property<Vec2> },
 }
 
 impl LayerKind {
@@ -27,6 +31,7 @@ impl LayerKind {
             LayerKind::Rect { .. } => "Rectangle",
             LayerKind::Ellipse { .. } => "Ellipse",
             LayerKind::Path { .. } => "Path",
+            LayerKind::Image { .. } => "Image",
         }
     }
 }
@@ -54,6 +59,48 @@ impl Transform {
     }
 }
 
+/// How a mask combines with the running mask factor (applied in list order).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MaskMode {
+    /// Show where this mask is (union with earlier masks).
+    #[default]
+    Add,
+    /// Hide where this mask is.
+    Subtract,
+    /// Show only where this mask and everything before it overlap.
+    Intersect,
+}
+
+/// A bezier-path mask on a layer, in the layer's local coordinates (same space as shapes).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mask {
+    pub id: Id,
+    pub name: String,
+    pub path: Property<BezierPath>,
+    pub mode: MaskMode,
+    pub inverted: bool,
+    /// 0..=100, animatable.
+    pub opacity: Property<f32>,
+    /// Feather radius in composition pixels (0 = hard edge).
+    pub feather: f32,
+    pub enabled: bool,
+}
+
+impl Mask {
+    pub fn new(id: Id, name: impl Into<String>, path: BezierPath) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            path: Property::new(path),
+            mode: MaskMode::Add,
+            inverted: false,
+            opacity: Property::new(100.0),
+            feather: 0.0,
+            enabled: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layer {
     pub id: Id,
@@ -65,6 +112,8 @@ pub struct Layer {
     pub in_point: f64,
     pub out_point: f64,
     pub enabled: bool,
+    #[serde(default)]
+    pub masks: Vec<Mask>,
 }
 
 impl Layer {
@@ -197,6 +246,7 @@ impl Project {
             LayerKind::Rect { .. } => [0.95, 0.45, 0.35, 1.0],
             LayerKind::Ellipse { .. } => [0.35, 0.85, 0.55, 1.0],
             LayerKind::Path { .. } => [0.95, 0.75, 0.35, 1.0],
+            LayerKind::Image { .. } => [1.0, 1.0, 1.0, 1.0],
         };
         let color = Property::new(color);
         let layer = Layer {
@@ -208,6 +258,7 @@ impl Project {
             in_point: 0.0,
             out_point: duration,
             enabled: true,
+            masks: Vec::new(),
         };
         self.comp_mut().layers.push(layer);
         id

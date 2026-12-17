@@ -122,7 +122,7 @@ impl Inverse {
 fn coverage(kind: &LayerKind, local: Vec2, time: f64) -> f32 {
     match kind {
         LayerKind::Solid => 1.0,
-        LayerKind::Rect { size } => {
+        LayerKind::Rect { size } | LayerKind::Image { size, .. } => {
             let s = size.at(time);
             let (hx, hy) = (s.x.abs() / 2.0, s.y.abs() / 2.0);
             if local.x.abs() <= hx && local.y.abs() <= hy {
@@ -185,6 +185,291 @@ impl Default for RenderOptions {
     fn default() -> Self {
         Self { scale: 1.0 }
     }
+}
+
+fn build_path(p: &crate::path::BezierPath) -> Option<tiny_skia::Path> {
+    if p.vertices.len() < 2 {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(p.vertices[0].pos.x, p.vertices[0].pos.y);
+    let segments = if p.closed {
+        p.vertices.len()
+    } else {
+        p.vertices.len() - 1
+    };
+    for i in 0..segments {
+        let a = &p.vertices[i];
+        let b = &p.vertices[(i + 1) % p.vertices.len()];
+        let (c1, c2) = (a.out_handle(), b.in_handle());
+        pb.cubic_to(c1.x, c1.y, c2.x, c2.y, b.pos.x, b.pos.y);
+    }
+    if p.closed {
+        pb.close();
+    }
+    pb.finish()
+}
+
+/// Fill one layer's shape onto `target` (comp-sized pixmap, premultiplied data).
+#[allow(clippy::too_many_arguments)]
+fn fill_shape(
+    target: &mut Pixmap,
+    layer: &Layer,
+    time: f64,
+    transform: Transform,
+    ts: Transform,
+    paint: &Paint,
+    w: u32,
+    h: u32,
+    opacity: f32,
+) {
+    match &layer.kind {
+        LayerKind::Solid => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(0.0, 0.0);
+            pb.line_to(w as f32, 0.0);
+            pb.line_to(w as f32, h as f32);
+            pb.line_to(0.0, h as f32);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                target.fill_path(&path, paint, tiny_skia::FillRule::Winding, ts, None);
+            }
+        }
+        LayerKind::Rect { size } => {
+            // Shapes live around local (0,0); the anchor is the pivot `transform` subtracts.
+            let s = size.at(time);
+            let half_x = (s.x / 2.0).abs();
+            let half_y = (s.y / 2.0).abs();
+            let mut pb = PathBuilder::new();
+            pb.move_to(-half_x, -half_y);
+            pb.line_to(half_x, -half_y);
+            pb.line_to(half_x, half_y);
+            pb.line_to(-half_x, half_y);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                target.fill_path(&path, paint, tiny_skia::FillRule::Winding, transform, None);
+            }
+        }
+        LayerKind::Ellipse { size } => {
+            let s = size.at(time);
+            let rx = (s.x / 2.0).abs();
+            let ry = (s.y / 2.0).abs();
+            let kappa = 0.5522848f32;
+            let ox = rx * kappa;
+            let oy = ry * kappa;
+            let mut pb = PathBuilder::new();
+            pb.move_to(0.0, -ry);
+            pb.cubic_to(ox, -ry, rx, -oy, rx, 0.0);
+            pb.cubic_to(rx, oy, ox, ry, 0.0, ry);
+            pb.cubic_to(-ox, ry, -rx, oy, -rx, 0.0);
+            pb.cubic_to(-rx, -oy, -ox, -ry, 0.0, -ry);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                target.fill_path(&path, paint, tiny_skia::FillRule::Winding, transform, None);
+            }
+        }
+        LayerKind::Path { path } => {
+            if let Some(sk_path) = build_path(&path.at(time)) {
+                target.fill_path(
+                    &sk_path,
+                    paint,
+                    tiny_skia::FillRule::Winding,
+                    transform,
+                    None,
+                );
+            }
+        }
+        LayerKind::Image { asset, size } => {
+            // Nearest-neighbour sampling through the inverse layer transform (v1 quality).
+            // A missing/undecodable file draws nothing rather than failing the frame.
+            let s = size.at(time);
+            let (sw, sh) = (s.x.abs(), s.y.abs());
+            if sw <= 0.0 || sh <= 0.0 {
+                return;
+            }
+            let Ok(img) = image::open(asset) else { return };
+            let rgba = img.to_rgba8();
+            let (iw, ih) = (rgba.width(), rgba.height());
+            if iw == 0 || ih == 0 {
+                return;
+            }
+            let Some(inv) = transform.invert() else {
+                return;
+            };
+            let (tw, th) = (target.width(), target.height());
+            let data = target.data_mut();
+            for y in 0..th {
+                for x in 0..tw {
+                    let mut pt = tiny_skia::Point::from_xy(x as f32 + 0.5, y as f32 + 0.5);
+                    inv.map_point(&mut pt);
+                    if pt.x.abs() > sw / 2.0 || pt.y.abs() > sh / 2.0 {
+                        continue;
+                    }
+                    let sx = (((pt.x + sw / 2.0) / sw) * iw as f32)
+                        .floor()
+                        .clamp(0.0, (iw - 1) as f32) as u32;
+                    let sy = (((pt.y + sh / 2.0) / sh) * ih as f32)
+                        .floor()
+                        .clamp(0.0, (ih - 1) as f32) as u32;
+                    let px = rgba.get_pixel(sx, sy);
+                    let a_norm = px[3] as f32 / 255.0;
+                    let sa = a_norm * opacity;
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let base = ((y * tw + x) * 4) as usize;
+                    let Some(d) = data.get_mut(base..base + 4) else {
+                        continue;
+                    };
+                    let inv_sa = 1.0 - sa;
+                    for c in 0..3 {
+                        let src = px[c] as f32 * a_norm * opacity;
+                        d[c] = (src + d[c] as f32 * inv_sa).round().clamp(0.0, 255.0) as u8;
+                    }
+                    d[3] = (sa * 255.0 + d[3] as f32 * inv_sa)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Separable box blur (prefix-sum based, O(n) per pass regardless of radius).
+fn box_blur(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let mut tmp = vec![0.0_f32; src.len()];
+    let mut prefix = vec![0.0_f32; w + 1];
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        prefix[0] = 0.0;
+        for (x, v) in row.iter().enumerate() {
+            prefix[x + 1] = prefix[x] + v;
+        }
+        for x in 0..w {
+            let lo = x.saturating_sub(radius);
+            let hi = (x + radius + 1).min(w);
+            tmp[y * w + x] = (prefix[hi] - prefix[lo]) / (hi - lo) as f32;
+        }
+    }
+    let mut out = vec![0.0_f32; src.len()];
+    let mut col_prefix = vec![0.0_f32; h + 1];
+    for x in 0..w {
+        col_prefix[0] = 0.0;
+        for y in 0..h {
+            col_prefix[y + 1] = col_prefix[y] + tmp[y * w + x];
+        }
+        for y in 0..h {
+            let lo = y.saturating_sub(radius);
+            let hi = (y + radius + 1).min(h);
+            out[y * w + x] = (col_prefix[hi] - col_prefix[lo]) / (hi - lo) as f32;
+        }
+    }
+    out
+}
+
+/// Per-pixel mask factor (0..1) for a layer at output resolution, masks applied in order.
+fn mask_factor(
+    layer: &Layer,
+    time: f64,
+    transform: Transform,
+    rw: u32,
+    rh: u32,
+    scale: f32,
+) -> Vec<f32> {
+    use crate::project::MaskMode;
+    let n = (rw * rh) as usize;
+    let mut factor: Option<Vec<f32>> = None;
+    for mask in layer.masks.iter().filter(|m| m.enabled) {
+        let opacity_raw = mask.opacity.at(time);
+        let opacity = if opacity_raw.is_finite() {
+            (opacity_raw / 100.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let Some(sk_path) = build_path(&mask.path.at(time)) else {
+            continue;
+        };
+        let Some(mut mp) = Pixmap::new(rw, rh) else {
+            continue;
+        };
+        let mut paint = Paint::default();
+        paint.set_color(color(1.0, 1.0, 1.0, opacity));
+        paint.anti_alias = true;
+        mp.fill_path(
+            &sk_path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            transform,
+            None,
+        );
+        let mut alpha: Vec<f32> = mp
+            .data()
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .map(|a| *a as f32 / 255.0)
+            .collect();
+        let radius = if mask.feather.is_finite() {
+            ((mask.feather * scale).round() as i32).clamp(0, 32) as usize
+        } else {
+            0
+        };
+        if radius > 0 {
+            alpha = box_blur(&alpha, rw as usize, rh as usize, radius);
+        }
+        if mask.inverted {
+            for a in alpha.iter_mut() {
+                *a = 1.0 - *a;
+            }
+        }
+        factor = Some(match (factor, mask.mode) {
+            (None, MaskMode::Add | MaskMode::Intersect) => alpha,
+            (None, MaskMode::Subtract) => alpha.iter().map(|a| 1.0 - a).collect(),
+            (Some(f), MaskMode::Add) => f.iter().zip(&alpha).map(|(cur, a)| cur.max(*a)).collect(),
+            (Some(f), MaskMode::Subtract) => f
+                .iter()
+                .zip(&alpha)
+                .map(|(cur, a)| cur * (1.0 - a))
+                .collect(),
+            (Some(f), MaskMode::Intersect) => {
+                f.iter().zip(&alpha).map(|(cur, a)| cur * a).collect()
+            }
+        });
+    }
+    factor.unwrap_or_else(|| vec![1.0; n])
+}
+
+/// Scalar version of the mask rules for one local point (hit-testing; feather ignored).
+fn mask_allows(layer: &Layer, local: Vec2, time: f64) -> bool {
+    use crate::project::MaskMode;
+    let mut factor: Option<f32> = None;
+    for mask in layer.masks.iter().filter(|m| m.enabled) {
+        let raw = mask.opacity.at(time);
+        let opacity = if raw.is_finite() {
+            (raw / 100.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let mut a = if point_in_polygon(local, &mask.path.at(time).flatten()) {
+            opacity
+        } else {
+            0.0
+        };
+        if mask.inverted {
+            a = 1.0 - a;
+        }
+        factor = Some(match (factor, mask.mode) {
+            (None, MaskMode::Add | MaskMode::Intersect) => a,
+            (None, MaskMode::Subtract) => 1.0 - a,
+            (Some(f), MaskMode::Add) => f.max(a),
+            (Some(f), MaskMode::Subtract) => f * (1.0 - a),
+            (Some(f), MaskMode::Intersect) => f * a,
+        });
+    }
+    factor.is_none_or(|f| f > 0.0)
 }
 
 pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
@@ -251,83 +536,53 @@ pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
         paint.set_color(color(lc[0], lc[1], lc[2], lc[3] * opacity));
         paint.anti_alias = true;
 
-        match &layer.kind {
-            LayerKind::Solid => {
-                let mut pb = PathBuilder::new();
-                pb.move_to(0.0, 0.0);
-                pb.line_to(w as f32, 0.0);
-                pb.line_to(w as f32, h as f32);
-                pb.line_to(0.0, h as f32);
-                pb.close();
-                if let Some(path) = pb.finish() {
-                    pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, ts, None);
+        let has_masks = layer.masks.iter().any(|m| m.enabled);
+        if !has_masks {
+            fill_shape(
+                &mut pixmap,
+                layer,
+                time,
+                transform,
+                ts,
+                &paint,
+                w,
+                h,
+                opacity,
+            );
+        } else if let Some(mut layer_pix) = Pixmap::new(rw, rh) {
+            fill_shape(
+                &mut layer_pix,
+                layer,
+                time,
+                transform,
+                ts,
+                &paint,
+                w,
+                h,
+                opacity,
+            );
+            let factor = mask_factor(layer, time, transform, rw, rh, scale);
+            let src = layer_pix.data().to_vec();
+            let dst = pixmap.data_mut();
+            for (i, f) in factor.iter().enumerate() {
+                let base = i * 4;
+                let Some(s) = src.get(base..base + 4) else {
+                    break;
+                };
+                let Some(d) = dst.get_mut(base..base + 4) else {
+                    break;
+                };
+                let sa = s[3] as f32 / 255.0 * f;
+                if sa <= 0.0 {
+                    continue;
                 }
-            }
-            LayerKind::Rect { size } => {
-                // Shapes live around local (0,0); the anchor is the pivot `transform` subtracts.
-                // Same centre `coverage` uses for hit-testing, so pick and pixels agree.
-                let s = size.at(time);
-                let half_x = (s.x / 2.0).abs();
-                let half_y = (s.y / 2.0).abs();
-                let mut pb = PathBuilder::new();
-                pb.move_to(-half_x, -half_y);
-                pb.line_to(half_x, -half_y);
-                pb.line_to(half_x, half_y);
-                pb.line_to(-half_x, half_y);
-                pb.close();
-                if let Some(path) = pb.finish() {
-                    pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, transform, None);
+                let inv = 1.0 - sa;
+                for c in 0..3 {
+                    d[c] = (s[c] as f32 * f + d[c] as f32 * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
                 }
-            }
-            LayerKind::Ellipse { size } => {
-                let s = size.at(time);
-                let rx = (s.x / 2.0).abs();
-                let ry = (s.y / 2.0).abs();
-                let kappa = 0.5522848f32;
-                let ox = rx * kappa;
-                let oy = ry * kappa;
-                let cx = 0.0;
-                let cy = 0.0;
-                let mut pb = PathBuilder::new();
-                pb.move_to(cx, cy - ry);
-                pb.cubic_to(cx + ox, cy - ry, cx + rx, cy - oy, cx + rx, cy);
-                pb.cubic_to(cx + rx, cy + oy, cx + ox, cy + ry, cx, cy + ry);
-                pb.cubic_to(cx - ox, cy + ry, cx - rx, cy + oy, cx - rx, cy);
-                pb.cubic_to(cx - rx, cy - oy, cx - ox, cy - ry, cx, cy - ry);
-                pb.close();
-                if let Some(path) = pb.finish() {
-                    pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, transform, None);
-                }
-            }
-            LayerKind::Path { path } => {
-                let p = path.at(time);
-                if p.vertices.len() >= 2 {
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(p.vertices[0].pos.x, p.vertices[0].pos.y);
-                    let segments = if p.closed {
-                        p.vertices.len()
-                    } else {
-                        p.vertices.len() - 1
-                    };
-                    for i in 0..segments {
-                        let a = &p.vertices[i];
-                        let b = &p.vertices[(i + 1) % p.vertices.len()];
-                        let (c1, c2) = (a.out_handle(), b.in_handle());
-                        pb.cubic_to(c1.x, c1.y, c2.x, c2.y, b.pos.x, b.pos.y);
-                    }
-                    if p.closed {
-                        pb.close();
-                    }
-                    if let Some(sk_path) = pb.finish() {
-                        pixmap.fill_path(
-                            &sk_path,
-                            &paint,
-                            tiny_skia::FillRule::Winding,
-                            transform,
-                            None,
-                        );
-                    }
-                }
+                d[3] = (sa * 255.0 + d[3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
@@ -345,9 +600,11 @@ pub fn hit_test(comp: &Comp, time: f64, point: Vec2) -> Option<crate::types::Id>
         .iter()
         .rev()
         .find(|l| {
-            l.visible_at(time)
-                && l.transform.opacity.at(time) > 0.0
-                && coverage(&l.kind, Inverse::new(l, time).apply(point), time) > 0.0
+            if !(l.visible_at(time) && l.transform.opacity.at(time) > 0.0) {
+                return false;
+            }
+            let local = Inverse::new(l, time).apply(point);
+            coverage(&l.kind, local, time) > 0.0 && mask_allows(l, local, time)
         })
         .map(|l| l.id)
 }

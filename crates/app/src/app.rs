@@ -10,8 +10,8 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2 as EVec2,
 };
 use kinema_core::{
-    tick_to_seconds, BezierPath, BezierVertex, Comp, Frame, Id, LayerKind, Project, Property,
-    RenderOptions, Vec2,
+    tick_to_seconds, BezierPath, BezierVertex, Comp, Frame, Id, LayerKind, Mask, MaskMode, Project,
+    Property, RenderOptions, Vec2,
 };
 
 /// One render job for the worker thread. `gen` increases with every request so stale
@@ -53,6 +53,15 @@ enum Edit {
     PathVertex(usize, BezierVertex),
     PathAddVertex,
     PathDeleteVertex(usize),
+    MaskAdd,
+    MaskDelete(usize),
+    MaskModeSet(usize, MaskMode),
+    MaskInvert(usize, bool),
+    MaskEnabled(usize, bool),
+    MaskOpacity(usize, f32),
+    MaskOpacityKey(usize),
+    MaskFeather(usize, f32),
+    MaskVertex(usize, usize, BezierVertex),
     Toggle(Prop),
 }
 
@@ -66,6 +75,7 @@ enum Dialog {
     Open,
     ExportPng,
     ExportSeq,
+    AddImage,
 }
 
 pub struct KinemaApp {
@@ -465,6 +475,13 @@ impl KinemaApp {
                     });
                     ui.close_menu();
                 }
+                if ui.button("New Image...").clicked() {
+                    if self.path.ends_with(".json") {
+                        self.path = "image.png".to_string();
+                    }
+                    self.dialog = Dialog::AddImage;
+                    ui.close_menu();
+                }
                 if ui.button("New Path").clicked() {
                     self.add_layer(LayerKind::Path {
                         path: Property::new(BezierPath::rectangle(Vec2::new(320.0, 180.0))),
@@ -620,7 +637,9 @@ impl KinemaApp {
         });
         // Shape size or path vertices, depending on the layer kind.
         match &layer.kind {
-            LayerKind::Rect { size } | LayerKind::Ellipse { size } => {
+            LayerKind::Rect { size }
+            | LayerKind::Ellipse { size }
+            | LayerKind::Image { size, .. } => {
                 edits.extend(vec2_row(
                     ui,
                     "Size",
@@ -682,6 +701,97 @@ impl KinemaApp {
             }
             LayerKind::Solid => {}
         }
+        if let LayerKind::Image { asset, .. } = &layer.kind {
+            ui.horizontal(|ui| {
+                ui.label("Asset");
+                ui.monospace(asset);
+            });
+        }
+        // Masks on this layer.
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.heading("Masks");
+            if ui.small_button("+ mask").clicked() {
+                edits.push(Edit::MaskAdd);
+            }
+        });
+        for (mi, mask) in layer.masks.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let mut enabled = mask.enabled;
+                if ui.checkbox(&mut enabled, "").changed() {
+                    edits.push(Edit::MaskEnabled(mi, enabled));
+                }
+                ui.label(&mask.name);
+                for (label, mode) in [
+                    ("Add", MaskMode::Add),
+                    ("Sub", MaskMode::Subtract),
+                    ("Intersect", MaskMode::Intersect),
+                ] {
+                    if ui.selectable_label(mask.mode == mode, label).clicked() {
+                        edits.push(Edit::MaskModeSet(mi, mode));
+                    }
+                }
+                if ui.small_button("x").on_hover_text("Delete mask").clicked() {
+                    edits.push(Edit::MaskDelete(mi));
+                }
+            });
+            ui.horizontal(|ui| {
+                let mut inverted = mask.inverted;
+                if ui.checkbox(&mut inverted, "Invert").changed() {
+                    edits.push(Edit::MaskInvert(mi, inverted));
+                }
+                ui.label("Opacity");
+                let mut op = mask.opacity.at(t);
+                if ui
+                    .add(egui::DragValue::new(&mut op).range(0.0..=100.0).speed(0.5))
+                    .changed()
+                {
+                    edits.push(Edit::MaskOpacity(mi, op));
+                }
+                if key_button(ui, mask.opacity.animated()) {
+                    edits.push(Edit::MaskOpacityKey(mi));
+                }
+                ui.label("Feather");
+                let mut feather = mask.feather;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut feather)
+                            .range(0.0..=256.0)
+                            .speed(0.5),
+                    )
+                    .changed()
+                {
+                    edits.push(Edit::MaskFeather(mi, feather));
+                }
+            });
+            let mpath = mask.path.at(t);
+            for (vi, v) in mpath.vertices.iter().enumerate() {
+                let (mut px, mut py) = (v.pos.x, v.pos.y);
+                let (mut ix, mut iy) = (v.in_tangent.x, v.in_tangent.y);
+                let (mut ox, mut oy) = (v.out_tangent.x, v.out_tangent.y);
+                ui.horizontal(|ui| {
+                    ui.small(format!("V{vi}"));
+                    let mut changed = false;
+                    changed |= ui.add(egui::DragValue::new(&mut px).speed(0.5)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut py).speed(0.5)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut ix).speed(0.5)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut iy).speed(0.5)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut ox).speed(0.5)).changed();
+                    changed |= ui.add(egui::DragValue::new(&mut oy).speed(0.5)).changed();
+                    if changed {
+                        edits.push(Edit::MaskVertex(
+                            mi,
+                            vi,
+                            BezierVertex {
+                                pos: Vec2::new(px, py),
+                                in_tangent: Vec2::new(ix, iy),
+                                out_tangent: Vec2::new(ox, oy),
+                            },
+                        ));
+                    }
+                });
+            }
+        }
         let tr = &layer.transform;
         edits.extend(vec2_row(
             ui,
@@ -738,6 +848,11 @@ impl KinemaApp {
         self.begin_edit();
         let time = self.time;
         let duration = self.project.comp().duration;
+        let mut new_mask_id = if edits.iter().any(|e| matches!(e, Edit::MaskAdd)) {
+            Some(self.project.id())
+        } else {
+            None
+        };
         let Some(layer) = self.project.comp_mut().layer_mut(id) else {
             return;
         };
@@ -753,14 +868,68 @@ impl KinemaApp {
                     Prop::Position => layer.transform.position.write(time, v),
                     Prop::Scale => layer.transform.scale.write(time, v),
                     Prop::Size => match &mut layer.kind {
-                        LayerKind::Rect { size } | LayerKind::Ellipse { size } => {
-                            size.write(time, v)
-                        }
+                        LayerKind::Rect { size }
+                        | LayerKind::Ellipse { size }
+                        | LayerKind::Image { size, .. } => size.write(time, v),
                         _ => {}
                     },
                     _ => {}
                 },
                 Edit::Color(c) => layer.color.write(time, c),
+                Edit::MaskAdd => {
+                    if let Some(mid) = new_mask_id.take() {
+                        let name = format!("Mask {}", layer.masks.len() + 1);
+                        layer.masks.push(Mask::new(
+                            mid,
+                            name,
+                            BezierPath::rectangle(Vec2::new(160.0, 120.0)),
+                        ));
+                    }
+                }
+                Edit::MaskDelete(i) => {
+                    if i < layer.masks.len() {
+                        layer.masks.remove(i);
+                    }
+                }
+                Edit::MaskModeSet(i, mode) => {
+                    if let Some(m) = layer.masks.get_mut(i) {
+                        m.mode = mode;
+                    }
+                }
+                Edit::MaskInvert(i, v) => {
+                    if let Some(m) = layer.masks.get_mut(i) {
+                        m.inverted = v;
+                    }
+                }
+                Edit::MaskEnabled(i, v) => {
+                    if let Some(m) = layer.masks.get_mut(i) {
+                        m.enabled = v;
+                    }
+                }
+                Edit::MaskOpacity(i, v) => {
+                    if let Some(m) = layer.masks.get_mut(i) {
+                        m.opacity.write(time, v.clamp(0.0, 100.0));
+                    }
+                }
+                Edit::MaskOpacityKey(i) => {
+                    if let Some(m) = layer.masks.get_mut(i) {
+                        m.opacity.toggle_key(time);
+                    }
+                }
+                Edit::MaskFeather(i, v) => {
+                    if let Some(m) = layer.masks.get_mut(i) {
+                        m.feather = if v.is_finite() { v.max(0.0) } else { 0.0 };
+                    }
+                }
+                Edit::MaskVertex(mi, vi, v) => {
+                    if let Some(m) = layer.masks.get_mut(mi) {
+                        let mut next = m.path.at(time);
+                        if vi < next.vertices.len() {
+                            next.vertices[vi] = v;
+                            m.path.write(time, next);
+                        }
+                    }
+                }
                 Edit::InOut(i, o) => {
                     layer.in_point = i.clamp(0.0, duration.max(0.0));
                     layer.out_point = o.clamp(layer.in_point, duration.max(layer.in_point));
@@ -798,9 +967,9 @@ impl KinemaApp {
                     Prop::Opacity => layer.transform.opacity.toggle_key(time),
                     Prop::Color => layer.color.toggle_key(time),
                     Prop::Size => match &mut layer.kind {
-                        LayerKind::Rect { size } | LayerKind::Ellipse { size } => {
-                            size.toggle_key(time)
-                        }
+                        LayerKind::Rect { size }
+                        | LayerKind::Ellipse { size }
+                        | LayerKind::Image { size, .. } => size.toggle_key(time),
                         _ => {}
                     },
                     Prop::Path => {
@@ -884,7 +1053,9 @@ impl KinemaApp {
                         .collect(),
                 ));
                 match &l.kind {
-                    LayerKind::Rect { size } | LayerKind::Ellipse { size } => props.push((
+                    LayerKind::Rect { size }
+                    | LayerKind::Ellipse { size }
+                    | LayerKind::Image { size, .. } => props.push((
                         "Size",
                         size.keys.iter().map(|k| tick_to_seconds(k.time)).collect(),
                     )),
@@ -1054,6 +1225,7 @@ impl KinemaApp {
             Dialog::Open => "Open Project",
             Dialog::ExportPng => "Export PNG (this frame)",
             Dialog::ExportSeq => "Export PNG Sequence (folder)",
+            Dialog::AddImage => "Add Image (PNG/JPEG path)",
             Dialog::None => return,
         };
         let mut open = true;
@@ -1084,6 +1256,13 @@ impl KinemaApp {
                     Dialog::Open => self.open(),
                     Dialog::ExportPng => self.export_png(),
                     Dialog::ExportSeq => self.export_sequence(),
+                    Dialog::AddImage => {
+                        let asset = self.path.clone();
+                        self.add_layer(LayerKind::Image {
+                            asset,
+                            size: Property::new(Vec2::new(320.0, 240.0)),
+                        });
+                    }
                     Dialog::None => {}
                 }
             }

@@ -12,7 +12,7 @@ pub mod render;
 pub mod types;
 
 pub use path::{BezierPath, BezierVertex};
-pub use project::{Comp, Layer, LayerKind, Project, Transform};
+pub use project::{Comp, Layer, LayerKind, Mask, MaskMode, Project, Transform};
 pub use property::{Animatable, Interpolation, Key, Property};
 pub use render::{render, Frame, RenderOptions};
 pub use types::{seconds_to_tick, tick_to_seconds, Id, Tick, Vec2, TICKS_PER_SECOND};
@@ -75,6 +75,7 @@ mod tests {
             in_point: 0.0,
             out_point: 5.0,
             enabled: true,
+            masks: Vec::new(),
         });
         c
     }
@@ -162,6 +163,7 @@ mod tests {
             in_point: 0.0,
             out_point: 5.0,
             enabled: true,
+            masks: Vec::new(),
         });
         assert_eq!(
             c.layer_at(0.0, Vec2::new(50.0, 50.0)),
@@ -291,6 +293,7 @@ mod tests {
             in_point: 0.0,
             out_point: 5.0,
             enabled: true,
+            masks: Vec::new(),
         });
         let f = render(&c, 0.0, RenderOptions::default());
         assert_eq!(f.pixel(50, 50), [0, 255, 0, 255], "inside the path rect");
@@ -357,6 +360,93 @@ mod tests {
             bytes.len() > 100,
             "a 100x100 frame is not empty: {} bytes",
             bytes.len()
+        );
+    }
+
+    #[test]
+    fn a_mask_reveals_only_part_of_a_layer() {
+        let mut c = rect_comp(); // 20x20 red rect at 50,50
+        let mut mask = Mask::new(9, "Mask 1", BezierPath::rectangle(Vec2::new(10.0, 20.0)));
+        c.layers[0].masks.push(mask.clone());
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(f.pixel(50, 50), [255, 0, 0, 255], "inside the mask shows");
+        assert_eq!(
+            f.pixel(42, 50),
+            [0, 0, 0, 255],
+            "outside the mask (left half) is hidden"
+        );
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(50.0, 50.0)),
+            Some(2),
+            "pick inside mask"
+        );
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(42.0, 50.0)),
+            None,
+            "pick outside mask"
+        );
+
+        // Subtract flips it: the middle disappears, the sides show.
+        mask.mode = MaskMode::Subtract;
+        c.layers[0].masks[0] = mask;
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(
+            f.pixel(50, 50),
+            [0, 0, 0, 255],
+            "subtracted middle is hidden"
+        );
+        assert_eq!(
+            f.pixel(42, 50),
+            [255, 0, 0, 255],
+            "subtract leaves the side"
+        );
+
+        // Inverted Add behaves like Subtract here.
+        let mut inv = Mask::new(10, "Inv", BezierPath::rectangle(Vec2::new(10.0, 20.0)));
+        inv.inverted = true;
+        c.layers[0].masks.clear();
+        c.layers[0].masks.push(inv);
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(
+            f.pixel(42, 50),
+            [255, 0, 0, 255],
+            "inverted mask shows outside it"
+        );
+    }
+
+    #[test]
+    fn an_image_layer_draws_its_file_scaled_to_its_size() {
+        let path = std::env::temp_dir().join(format!("kinema-test-{}.png", std::process::id()));
+        let src = Frame {
+            width: 2,
+            height: 2,
+            pixels: [255, 0, 0, 255].repeat(4),
+        };
+        src.write_png(path.to_str().unwrap()).unwrap();
+        let mut c = rect_comp();
+        c.layers.clear();
+        c.layers.push(Layer {
+            id: 11,
+            name: "Image 1".into(),
+            kind: LayerKind::Image {
+                asset: path.to_string_lossy().into_owned(),
+                size: Property::new(Vec2::new(20.0, 20.0)),
+            },
+            color: Property::new([1.0, 1.0, 1.0, 1.0]),
+            transform: Transform::at(Vec2::new(50.0, 50.0)),
+            in_point: 0.0,
+            out_point: 5.0,
+            enabled: true,
+            masks: Vec::new(),
+        });
+        let f = render(&c, 0.0, RenderOptions::default());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(f.pixel(50, 50), [255, 0, 0, 255], "image drawn at centre");
+        assert_eq!(f.pixel(50, 20), [0, 0, 0, 255], "outside the image rect");
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(50.0, 50.0)),
+            Some(11),
+            "image picks like a rect"
         );
     }
 
