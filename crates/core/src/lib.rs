@@ -13,8 +13,8 @@ pub mod types;
 
 pub use path::{BezierPath, BezierVertex};
 pub use project::{
-    Comp, EffectInstance, EffectKind, Layer, LayerKind, Mask, MaskMode, Project, TextAlign,
-    Transform,
+    BlendMode, Comp, EffectInstance, EffectKind, Layer, LayerKind, Mask, MaskMode, Project,
+    TextAlign, Transform,
 };
 pub use property::{Animatable, Interpolation, Key, Property};
 pub use render::default_font_path;
@@ -84,6 +84,7 @@ mod tests {
             masks: Vec::new(),
             effects: Vec::new(),
             parent: None,
+            blend: BlendMode::Normal,
         });
         c
     }
@@ -174,6 +175,7 @@ mod tests {
             masks: Vec::new(),
             effects: Vec::new(),
             parent: None,
+            blend: BlendMode::Normal,
         });
         assert_eq!(
             c.layer_at(0.0, Vec2::new(50.0, 50.0)),
@@ -306,6 +308,7 @@ mod tests {
             masks: Vec::new(),
             effects: Vec::new(),
             parent: None,
+            blend: BlendMode::Normal,
         });
         let f = render(&c, 0.0, RenderOptions::default());
         assert_eq!(f.pixel(50, 50), [0, 255, 0, 255], "inside the path rect");
@@ -452,6 +455,7 @@ mod tests {
             masks: Vec::new(),
             effects: Vec::new(),
             parent: None,
+            blend: BlendMode::Normal,
         });
         let f = render(&c, 0.0, RenderOptions::default());
         let _ = std::fs::remove_file(&path);
@@ -488,6 +492,7 @@ mod tests {
             masks: Vec::new(),
             effects: Vec::new(),
             parent: None,
+            blend: BlendMode::Normal,
         });
         let f = render(&c, 0.0, RenderOptions::default());
         let inked = (0..100_u32)
@@ -580,6 +585,19 @@ mod tests {
     }
 
     #[test]
+    fn a_key_interpolation_can_be_changed_at_a_time() {
+        let mut p = Property::new(0.0f32);
+        p.key(0.0, 0.0);
+        p.key(1.0, 10.0);
+        assert!(p.set_interpolation(0.0, Interpolation::Hold));
+        assert_eq!(p.at(0.5), 0.0, "a hold key keeps its value");
+        assert!(
+            !p.set_interpolation(0.7, Interpolation::Ease),
+            "no key at 0.7"
+        );
+    }
+
+    #[test]
     fn moving_a_key_keeps_its_value_and_replaces_the_target() {
         let mut p = Property::new(0.0f32);
         p.key(1.0, 10.0);
@@ -611,6 +629,7 @@ mod tests {
             masks: Vec::new(),
             effects: Vec::new(),
             parent: None,
+            blend: BlendMode::Normal,
         });
         assert!(c.move_layer(id, 1), "the first layer goes up");
         assert_eq!(c.layers[1].id, id);
@@ -643,6 +662,7 @@ mod tests {
             masks: Vec::new(),
             effects: Vec::new(),
             parent: None,
+            blend: BlendMode::Normal,
         });
         assert!(c.set_parent(child, Some(30)));
         // The child's origin (50,50) in parent space is rotated 90 deg -> (-50,50),
@@ -749,6 +769,30 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn a_multiply_blend_darkens_and_screen_lightens() {
+        let mut c = rect_comp();
+        c.background = [0.5, 0.5, 0.5, 1.0];
+        c.layers[0].color = Property::new([0.5, 0.5, 0.5, 1.0]);
+        c.layers[0].blend = BlendMode::Multiply;
+        let f = render(&c, 0.0, RenderOptions::default());
+        let [r, _, _, _] = f.pixel(50, 50);
+        assert!((r as i32 - 64).abs() <= 2, "0.5 * 0.5 = 0.25 grey: {r}");
+        c.layers[0].blend = BlendMode::Screen;
+        let f = render(&c, 0.0, RenderOptions::default());
+        let [r, _, _, _] = f.pixel(50, 50);
+        assert!(
+            (r as i32 - 191).abs() <= 2,
+            "0.5 screen 0.5 = 0.75 grey: {r}"
+        );
+        c.layers[0].blend = BlendMode::Normal;
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert!(
+            (f.pixel(50, 50)[0] as i32 - 128).abs() <= 2,
+            "normal replaces"
+        );
     }
 
     #[test]

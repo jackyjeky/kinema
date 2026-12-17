@@ -148,6 +148,18 @@ impl<T: Animatable> Property<T> {
         }
     }
 
+    /// Sets the interpolation of the key at `time`, if there is one.
+    pub fn set_interpolation(&mut self, time_seconds: f64, interp: Interpolation) -> bool {
+        let time = seconds_to_tick(time_seconds);
+        match self.keys.binary_search_by_key(&time, |k| k.time) {
+            Ok(i) => {
+                self.keys[i].interpolation = interp;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Moves the key at `from` to `to` (keeping its value, interpolation and handles).
     /// A key already at `to` is replaced by the moved one. False if there was no key at `from`.
     pub fn move_key(&mut self, from_seconds: f64, to_seconds: f64) -> bool {

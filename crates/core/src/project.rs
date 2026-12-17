@@ -82,6 +82,46 @@ impl Transform {
     }
 }
 
+/// How a layer's pixels combine with what is already drawn underneath.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Add,
+    Multiply,
+    Screen,
+    Overlay,
+}
+
+impl BlendMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            BlendMode::Normal => "Normal",
+            BlendMode::Add => "Add",
+            BlendMode::Multiply => "Multiply",
+            BlendMode::Screen => "Screen",
+            BlendMode::Overlay => "Overlay",
+        }
+    }
+
+    /// The per-channel blend function `B(backdrop, source)` on straight colours 0..=1.
+    pub fn blend(&self, cb: f32, cs: f32) -> f32 {
+        match self {
+            BlendMode::Normal => cs,
+            BlendMode::Add => (cb + cs).min(1.0),
+            BlendMode::Multiply => cb * cs,
+            BlendMode::Screen => cb + cs - cb * cs,
+            BlendMode::Overlay => {
+                if cb <= 0.5 {
+                    2.0 * cb * cs
+                } else {
+                    1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+                }
+            }
+        }
+    }
+}
+
 /// How a mask combines with the running mask factor (applied in list order).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MaskMode {
@@ -205,6 +245,8 @@ pub struct Layer {
     /// Parent layer: this layer's transform is applied inside the parent's.
     #[serde(default)]
     pub parent: Option<Id>,
+    #[serde(default)]
+    pub blend: BlendMode,
 }
 
 impl Layer {
@@ -396,6 +438,7 @@ impl Project {
             masks: Vec::new(),
             effects: Vec::new(),
             parent: None,
+            blend: BlendMode::Normal,
         };
         self.comp_mut().layers.push(layer);
         id

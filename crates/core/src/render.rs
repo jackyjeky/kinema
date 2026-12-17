@@ -1035,6 +1035,54 @@ fn shadow_buffer(
     out
 }
 
+/// Composite `src` onto `dst` with a blend `mode` (W3C compositing formula), scaled by
+/// per-pixel `factor`. Normal falls back to plain source-over.
+fn composite_blend(
+    dst: &mut [u8],
+    src: &[u8],
+    factor: Option<&[f32]>,
+    mode: crate::project::BlendMode,
+) {
+    if mode == crate::project::BlendMode::Normal {
+        composite_over(dst, src, factor);
+        return;
+    }
+    let count = (src.len() / 4).min(dst.len() / 4);
+    for i in 0..count {
+        let base = i * 4;
+        let (Some(s), Some(d)) = (src.get(base..base + 4), dst.get_mut(base..base + 4)) else {
+            break;
+        };
+        let f = factor.and_then(|v| v.get(i).copied()).unwrap_or(1.0);
+        let raw_sa = s[3] as f32 / 255.0;
+        let sa = raw_sa * f;
+        if sa <= 0.0 {
+            continue;
+        }
+        let da = d[3] as f32 / 255.0;
+        let ao = sa + da * (1.0 - sa);
+        if ao <= 0.0 {
+            continue;
+        }
+        for c in 0..3 {
+            let cs = if raw_sa > 0.0 {
+                (s[c] as f32 / 255.0 / raw_sa).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cb = if da > 0.0 {
+                (d[c] as f32 / 255.0 / da).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let blended = mode.blend(cb, cs);
+            let co = (sa * (1.0 - da) * cs + sa * da * blended + (1.0 - sa) * da * cb) / ao;
+            d[c] = (co * ao * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        d[3] = (ao * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
 /// Source-over composite premultiplied `src` onto `dst`, scaled by per-pixel `factor`
 /// (`None` = fully opaque factor).
 fn composite_over(dst: &mut [u8], src: &[u8], factor: Option<&[f32]>) {
@@ -1118,7 +1166,8 @@ fn render_comps(comps: &[Comp], comp: &Comp, time: f64, opts: RenderOptions, dep
 
         let has_masks = layer.masks.iter().any(|m| m.enabled);
         let has_effects = layer.effects.iter().any(|e| e.enabled);
-        if !has_masks && !has_effects {
+        let has_blend = layer.blend != crate::project::BlendMode::Normal;
+        if !has_masks && !has_effects && !has_blend {
             fill_shape(
                 &mut pixmap,
                 comps,
@@ -1169,9 +1218,14 @@ fn render_comps(comps: &[Comp], comp: &Comp, time: f64, opts: RenderOptions, dep
             }
             if has_masks {
                 let factor = mask_factor(layer, time, transform, rw, rh, scale);
-                composite_over(pixmap.data_mut(), layer_pix.data(), Some(&factor));
+                composite_blend(
+                    pixmap.data_mut(),
+                    layer_pix.data(),
+                    Some(&factor),
+                    layer.blend,
+                );
             } else {
-                composite_over(pixmap.data_mut(), layer_pix.data(), None);
+                composite_blend(pixmap.data_mut(), layer_pix.data(), None, layer.blend);
             }
         }
     }

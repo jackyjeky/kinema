@@ -10,8 +10,9 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2 as EVec2,
 };
 use kinema_core::{
-    tick_to_seconds, world_transform, BezierPath, BezierVertex, EffectInstance, EffectKind, Frame,
-    Id, LayerKind, Mask, MaskMode, Project, Property, RenderOptions, TextAlign, Vec2,
+    tick_to_seconds, world_transform, BezierPath, BezierVertex, BlendMode, EffectInstance,
+    EffectKind, Frame, Id, LayerKind, Mask, MaskMode, Project, Property, RenderOptions, TextAlign,
+    Vec2,
 };
 
 /// One render job for the worker thread. `gen` increases with every request so stale
@@ -57,6 +58,8 @@ enum Edit {
     TextAlignSet(TextAlign),
     Parent(Option<Id>),
     PrecompComp(Id),
+    Blend(BlendMode),
+    InterpKey(Prop, kinema_core::Interpolation),
     InOut(f64, f64),
     PathVertex(usize, BezierVertex),
     PathAddVertex,
@@ -954,6 +957,24 @@ impl KinemaApp {
                 ui.monospace(asset);
             });
         }
+        egui::ComboBox::from_label("Blend")
+            .selected_text(layer.blend.label())
+            .show_ui(ui, |ui| {
+                for mode in [
+                    BlendMode::Normal,
+                    BlendMode::Add,
+                    BlendMode::Multiply,
+                    BlendMode::Screen,
+                    BlendMode::Overlay,
+                ] {
+                    if ui
+                        .selectable_label(layer.blend == mode, mode.label())
+                        .clicked()
+                    {
+                        edits.push(Edit::Blend(mode));
+                    }
+                }
+            });
         // Parenting: choose another layer whose transform this one follows.
         let parent_name = layer
             .parent
@@ -1186,6 +1207,32 @@ impl KinemaApp {
             tr.opacity.at(t),
             tr.opacity.animated(),
         ));
+        // Interpolation of the key under the playhead, per property.
+        edits.extend(interp_combo(ui, &tr.anchor, t, Prop::Anchor));
+        edits.extend(interp_combo(ui, &tr.position, t, Prop::Position));
+        edits.extend(interp_combo(ui, &tr.scale, t, Prop::Scale));
+        edits.extend(interp_combo(ui, &tr.rotation, t, Prop::Rotation));
+        edits.extend(interp_combo(ui, &tr.opacity, t, Prop::Opacity));
+        edits.extend(interp_combo(ui, &layer.color, t, Prop::Color));
+        match &layer.kind {
+            LayerKind::Rect { size }
+            | LayerKind::Ellipse { size }
+            | LayerKind::Image { size, .. } => {
+                edits.extend(interp_combo(ui, size, t, Prop::Size));
+            }
+            LayerKind::Path { path } => {
+                edits.extend(interp_combo(ui, path, t, Prop::Path));
+            }
+            LayerKind::Text {
+                font_size,
+                box_size,
+                ..
+            } => {
+                edits.extend(interp_combo(ui, font_size, t, Prop::FontSize));
+                edits.extend(interp_combo(ui, box_size, t, Prop::TextBox));
+            }
+            LayerKind::Solid | LayerKind::Precomp { .. } => {}
+        }
         let (mut in_point, mut out_point) = (layer.in_point, layer.out_point);
         ui.horizontal(|ui| {
             ui.label("In / Out");
@@ -1220,6 +1267,39 @@ impl KinemaApp {
         for e in edits {
             match e {
                 Edit::Parent(p) => parent_edit = Some(p),
+                Edit::Blend(m) => layer.blend = m,
+                Edit::InterpKey(p, interp) => {
+                    let _ = match p {
+                        Prop::Anchor => layer.transform.anchor.set_interpolation(time, interp),
+                        Prop::Position => layer.transform.position.set_interpolation(time, interp),
+                        Prop::Scale => layer.transform.scale.set_interpolation(time, interp),
+                        Prop::Rotation => layer.transform.rotation.set_interpolation(time, interp),
+                        Prop::Opacity => layer.transform.opacity.set_interpolation(time, interp),
+                        Prop::Color => layer.color.set_interpolation(time, interp),
+                        Prop::Size => match &mut layer.kind {
+                            LayerKind::Rect { size }
+                            | LayerKind::Ellipse { size }
+                            | LayerKind::Image { size, .. } => size.set_interpolation(time, interp),
+                            _ => false,
+                        },
+                        Prop::Path => match &mut layer.kind {
+                            LayerKind::Path { path } => path.set_interpolation(time, interp),
+                            _ => false,
+                        },
+                        Prop::FontSize => match &mut layer.kind {
+                            LayerKind::Text { font_size, .. } => {
+                                font_size.set_interpolation(time, interp)
+                            }
+                            _ => false,
+                        },
+                        Prop::TextBox => match &mut layer.kind {
+                            LayerKind::Text { box_size, .. } => {
+                                box_size.set_interpolation(time, interp)
+                            }
+                            _ => false,
+                        },
+                    };
+                }
                 Edit::PrecompComp(cid) => {
                     if matches!(layer.kind, LayerKind::Precomp { .. }) {
                         layer.kind = LayerKind::Precomp { comp_id: cid };
@@ -2003,6 +2083,32 @@ fn vec2_row(ui: &mut egui::Ui, label: &str, id: Prop, value: Vec2, animated: boo
         }
         if key_button(ui, animated) {
             edit = Some(Edit::Toggle(id));
+        }
+    });
+    edit
+}
+
+/// When a key exists at `time`, a small combo to change its interpolation.
+fn interp_combo<T: kinema_core::Animatable>(
+    ui: &mut egui::Ui,
+    p: &Property<T>,
+    time: f64,
+    prop: Prop,
+) -> Option<Edit> {
+    use kinema_core::Interpolation;
+    let key = p.key_at(time)?;
+    let mut edit = None;
+    ui.horizontal(|ui| {
+        ui.add_space(76.0);
+        for (label, interp) in [
+            ("Lin", Interpolation::Linear),
+            ("Hold", Interpolation::Hold),
+            ("Ease", Interpolation::Ease),
+            ("Bez", Interpolation::Bezier),
+        ] {
+            if ui.small(label).clicked() && key.interpolation != interp {
+                edit = Some(Edit::InterpKey(prop, interp));
+            }
         }
     });
     edit
