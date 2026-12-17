@@ -1418,36 +1418,80 @@ pub fn export_mp4(
     fps: f64,
     frames: impl Iterator<Item = Frame>,
 ) -> Result<usize, String> {
+    export_with_ffmpeg(
+        path,
+        width,
+        height,
+        fps,
+        frames,
+        &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"],
+    )
+}
+
+/// Encodes frames into a VP9 WebM with an alpha channel (for transparent overlays).
+pub fn export_webm(
+    path: &str,
+    width: u32,
+    height: u32,
+    fps: f64,
+    frames: impl Iterator<Item = Frame>,
+) -> Result<usize, String> {
+    export_with_ffmpeg(
+        path,
+        width,
+        height,
+        fps,
+        frames,
+        &[
+            "-c:v",
+            "libvpx-vp9",
+            "-pix_fmt",
+            "yuva420p",
+            "-b:v",
+            "0",
+            "-crf",
+            "30",
+        ],
+    )
+}
+
+fn export_with_ffmpeg(
+    path: &str,
+    width: u32,
+    height: u32,
+    fps: f64,
+    frames: impl Iterator<Item = Frame>,
+    codec: &[&str],
+) -> Result<usize, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
     if width == 0 || height == 0 || !fps.is_finite() || fps <= 0.0 {
         return Err("invalid video parameters".to_string());
     }
+    let mut args: Vec<String> = [
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgba",
+        "-video_size",
+        &format!("{width}x{height}"),
+        "-framerate",
+        &format!("{fps}"),
+        "-i",
+        "-",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.extend(codec.iter().map(|s| s.to_string()));
+    args.push(path.to_string());
     let mut child = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pixel_format",
-            "rgba",
-            "-video_size",
-            &format!("{width}x{height}"),
-            "-framerate",
-            &format!("{fps}"),
-            "-i",
-            "-",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            "18",
-            path,
-        ])
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

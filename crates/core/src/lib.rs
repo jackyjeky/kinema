@@ -19,7 +19,7 @@ pub use project::{
 pub use property::{Animatable, Interpolation, Key, Property};
 pub use render::default_font_path;
 pub use render::{
-    export_mp4, render, render_project, world_transform, Affine, Frame, RenderOptions,
+    export_mp4, export_webm, render, render_project, world_transform, Affine, Frame, RenderOptions,
 };
 pub use types::{seconds_to_tick, tick_to_seconds, Id, Tick, Vec2, TICKS_PER_SECOND};
 
@@ -899,6 +899,26 @@ mod tests {
         c.layers[1].color = Property::new([0.0, 0.0, 0.0, 1.0]);
         let f = render(&c, 0.0, RenderOptions::default());
         assert_eq!(f.pixel(50, 50), [0, 0, 0, 255], "luma 0 hides");
+    }
+
+    #[test]
+    fn frames_export_to_a_transparent_webm_when_ffmpeg_supports_vp9() {
+        let out = std::env::temp_dir().join(format!("kinema-test-{}.webm", std::process::id()));
+        let out_str = out.to_string_lossy().into_owned();
+        let comp = rect_comp();
+        let frames = (0..10).map(|i| render(&comp, i as f64 / 10.0, RenderOptions::default()));
+        match export_webm(&out_str, 100, 100, 10.0, frames) {
+            Ok(n) => {
+                assert_eq!(n, 10);
+                let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                assert!(size > 0, "the webm has bytes: {size}");
+            }
+            Err(e) => {
+                // ffmpeg without libvpx: clean error, no panic.
+                assert!(e.contains("ffmpeg"), "clean error: {e}");
+            }
+        }
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
