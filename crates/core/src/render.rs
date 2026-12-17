@@ -175,8 +175,25 @@ pub fn world_transform(comp: &Comp, layer: &Layer, time: f64) -> Affine {
     world
 }
 
-fn coverage(kind: &LayerKind, local: Vec2, time: f64) -> f32 {
+fn precomp_size(comps: &[Comp], comp_id: crate::types::Id) -> Option<Vec2> {
+    comps
+        .iter()
+        .find(|c| c.id == comp_id)
+        .map(|c| Vec2::new(c.width as f32, c.height as f32))
+}
+
+fn coverage(kind: &LayerKind, local: Vec2, time: f64, comps: &[Comp]) -> f32 {
     match kind {
+        LayerKind::Precomp { comp_id } => {
+            let Some(size) = precomp_size(comps, *comp_id) else {
+                return 0.0;
+            };
+            if local.x.abs() <= size.x / 2.0 && local.y.abs() <= size.y / 2.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
         LayerKind::Solid => 1.0,
         LayerKind::Rect { size } | LayerKind::Image { size, .. } => {
             let s = size.at(time);
@@ -440,6 +457,7 @@ fn build_path(p: &crate::path::BezierPath) -> Option<tiny_skia::Path> {
 #[allow(clippy::too_many_arguments)]
 fn fill_shape(
     target: &mut Pixmap,
+    comps: &[Comp],
     layer: &Layer,
     time: f64,
     transform: Transform,
@@ -449,6 +467,7 @@ fn fill_shape(
     h: u32,
     opacity: f32,
     tint: [f32; 4],
+    depth: u32,
 ) {
     match &layer.kind {
         LayerKind::Solid => {
@@ -612,6 +631,82 @@ fn fill_shape(
                     let inv_sa = 1.0 - sa;
                     for c in 0..3 {
                         d[c] = (tc[c] * sa * 255.0 + d[c] as f32 * inv_sa)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                    d[3] = (sa * 255.0 + d[3] as f32 * inv_sa)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        LayerKind::Precomp { comp_id } => {
+            // Render the nested comp and sample it like an image. The depth limit stops
+            // self/mutual references from recursing forever.
+            if depth >= 8 {
+                return;
+            }
+            let Some(sub) = comps.iter().find(|c| c.id == *comp_id) else {
+                return;
+            };
+            let (sw, sh) = (sub.width.max(1) as f32, sub.height.max(1) as f32);
+            let sub_frame = render_comps(
+                comps,
+                sub,
+                time,
+                RenderOptions {
+                    scale: target.width() as f32 / sw,
+                },
+                depth + 1,
+            );
+            let (iw, ih) = (sub_frame.width, sub_frame.height);
+            if iw == 0 || ih == 0 {
+                return;
+            }
+            let Some(inv) = transform.invert() else {
+                return;
+            };
+            let tc = [
+                channel(tint[0]),
+                channel(tint[1]),
+                channel(tint[2]),
+                channel(tint[3]),
+            ];
+            let (tw, th) = (target.width(), target.height());
+            let data = target.data_mut();
+            for y in 0..th {
+                for x in 0..tw {
+                    let mut pt = tiny_skia::Point::from_xy(x as f32 + 0.5, y as f32 + 0.5);
+                    inv.map_point(&mut pt);
+                    if pt.x.abs() > sw / 2.0 || pt.y.abs() > sh / 2.0 {
+                        continue;
+                    }
+                    let sx = (((pt.x + sw / 2.0) / sw) * iw as f32)
+                        .floor()
+                        .clamp(0.0, (iw - 1) as f32) as u32;
+                    let sy = (((pt.y + sh / 2.0) / sh) * ih as f32)
+                        .floor()
+                        .clamp(0.0, (ih - 1) as f32) as u32;
+                    let px = sub_frame.pixel(sx, sy);
+                    let a_norm = px[3] as f32 / 255.0;
+                    let sa = a_norm * tc[3];
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let base = ((y * tw + x) * 4) as usize;
+                    let Some(d) = data.get_mut(base..base + 4) else {
+                        continue;
+                    };
+                    let inv_sa = 1.0 - sa;
+                    for c in 0..3 {
+                        // The sub-frame is premultiplied: un-premultiply to tint it.
+                        let straight = if a_norm > 0.0 {
+                            px[c] as f32 / 255.0 / a_norm
+                        } else {
+                            0.0
+                        };
+                        let src = straight * tc[c] * a_norm * tc[3];
+                        d[c] = (src * 255.0 + d[c] as f32 * inv_sa)
                             .round()
                             .clamp(0.0, 255.0) as u8;
                     }
@@ -956,7 +1051,18 @@ fn composite_over(dst: &mut [u8], src: &[u8], factor: Option<&[f32]>) {
     }
 }
 
+/// Renders one composition on its own (precomp layers see only it, so nested comps
+/// draw nothing). Most callers want [`render_project`].
 pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
+    render_comps(std::slice::from_ref(comp), comp, time, opts, 0)
+}
+
+/// Renders the project's active composition, resolving precomps from all its comps.
+pub fn render_project(project: &crate::project::Project, time: f64, opts: RenderOptions) -> Frame {
+    render_comps(&project.comps, project.comp(), time, opts, 0)
+}
+
+fn render_comps(comps: &[Comp], comp: &Comp, time: f64, opts: RenderOptions, depth: u32) -> Frame {
     let scale = if opts.scale.is_finite() {
         opts.scale.clamp(0.1, 1.0)
     } else {
@@ -1007,6 +1113,7 @@ pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
         if !has_masks && !has_effects {
             fill_shape(
                 &mut pixmap,
+                comps,
                 layer,
                 time,
                 transform,
@@ -1016,10 +1123,12 @@ pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
                 h,
                 opacity,
                 [lc[0], lc[1], lc[2], lc[3] * opacity],
+                depth,
             );
         } else if let Some(mut layer_pix) = Pixmap::new(rw, rh) {
             fill_shape(
                 &mut layer_pix,
+                comps,
                 layer,
                 time,
                 transform,
@@ -1029,6 +1138,7 @@ pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
                 h,
                 opacity,
                 [lc[0], lc[1], lc[2], lc[3] * opacity],
+                depth,
             );
             // Drop shadows are cast from the pristine layer alpha, under the layer.
             let mut shadows: Vec<Vec<u8>> = Vec::new();
@@ -1066,7 +1176,7 @@ pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
     }
 }
 
-pub fn hit_test(comp: &Comp, time: f64, point: Vec2) -> Option<crate::types::Id> {
+pub fn hit_test(comps: &[Comp], comp: &Comp, time: f64, point: Vec2) -> Option<crate::types::Id> {
     comp.layers
         .iter()
         .rev()
@@ -1079,7 +1189,7 @@ pub fn hit_test(comp: &Comp, time: f64, point: Vec2) -> Option<crate::types::Id>
                 return false; // degenerate (zero scale) layers cover nothing
             };
             let local = inv.apply(point);
-            coverage(&l.kind, local, time) > 0.0 && mask_allows(l, local, time)
+            coverage(&l.kind, local, time, comps) > 0.0 && mask_allows(l, local, time)
         })
         .map(|l| l.id)
 }

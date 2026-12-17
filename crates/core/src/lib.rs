@@ -18,7 +18,7 @@ pub use project::{
 };
 pub use property::{Animatable, Interpolation, Key, Property};
 pub use render::default_font_path;
-pub use render::{render, world_transform, Affine, Frame, RenderOptions};
+pub use render::{render, render_project, world_transform, Affine, Frame, RenderOptions};
 pub use types::{seconds_to_tick, tick_to_seconds, Id, Tick, Vec2, TICKS_PER_SECOND};
 
 #[cfg(test)]
@@ -678,6 +678,55 @@ mod tests {
         // Cycles: child cannot parent itself or its parent.
         assert!(!c.set_parent(child, Some(child)));
         assert!(!c.set_parent(30, Some(child)), "would form a cycle");
+    }
+
+    #[test]
+    fn a_precomp_draws_the_nested_composition_and_self_reference_stops() {
+        let mut p = Project::new(); // Main Comp, 1920x1080, one rect
+                                    // A tiny nested comp with a green rect in the middle.
+        let sub_id = p.add_comp("Nested");
+        p.active_comp = p.comps.len() - 1;
+        p.comp_mut().width = 100;
+        p.comp_mut().height = 100;
+        p.comp_mut().background = [0.0, 0.0, 0.0, 1.0];
+        p.add_layer(
+            LayerKind::Rect {
+                size: Property::new(Vec2::new(20.0, 20.0)),
+            },
+            "Green",
+        );
+        // Make it green and centred.
+        let i = p.comp().layers.len() - 1;
+        p.comp_mut().layers[i].color = Property::new([0.0, 1.0, 0.0, 1.0]);
+        p.comp_mut().layers[i].transform.position = Property::new(Vec2::new(50.0, 50.0));
+        // Main comp: clear it, add the precomp layer in the middle.
+        p.active_comp = 0;
+        p.comp_mut().width = 100;
+        p.comp_mut().height = 100;
+        p.comp_mut().background = [0.0, 0.0, 0.0, 1.0];
+        p.comp_mut().layers.clear();
+        p.add_layer(LayerKind::Precomp { comp_id: sub_id }, "Precomp 1");
+        let i = p.comp().layers.len() - 1;
+        p.comp_mut().layers[i].transform.position = Property::new(Vec2::new(50.0, 50.0));
+
+        let f = p.render(0.0, RenderOptions::default());
+        assert_eq!(
+            f.pixel(50, 50),
+            [0, 255, 0, 255],
+            "nested green rect shows through"
+        );
+        assert_eq!(f.pixel(10, 10), [0, 0, 0, 255], "background elsewhere");
+        assert_eq!(
+            p.layer_at(0.0, Vec2::new(50.0, 50.0)),
+            Some(p.comp().layers[i].id)
+        );
+
+        // Self-reference: a comp containing a precomp of itself must not loop forever.
+        p.comp_mut().layers[i].kind = LayerKind::Precomp {
+            comp_id: p.comp().id,
+        };
+        let f = p.render(0.0, RenderOptions::default());
+        assert_eq!((f.width, f.height), (100, 100), "still renders a frame");
     }
 
     #[test]

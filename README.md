@@ -48,6 +48,8 @@ Delete removes the selected layer, Esc pauses.
   to trim its in/out points (clicking the bar seeks), and move layers up/down in stacking order.
 - Parenting: a layer can follow another layer's transform (dropdown in the properties panel,
   cycle-safe). Drawing and picking share one world matrix.
+- Precompositions: nest a comp as a layer (New Precomp, source comp switchable), edit it by
+  switching the active comp in the toolbar; self/mutual references are depth-limited at render.
 - Undo / redo (a whole drag or a burst of typing is one step), project save / open as JSON.
 - Export the current frame as PNG, or the whole composition as a PNG sequence
   (`frame_0000.png` …), always at full resolution.
@@ -59,7 +61,7 @@ are refused with an explanation instead of being misread.
 
 ## Roadmap
 
-1. **Editing depth**: pen tool in the Viewer, precompositions. (Parenting works.)
+1. **Editing depth**: pen tool in the Viewer. (Parenting and precompositions work.)
 2. **Keyframes**: easing handle editing in the UI and a graph editor, keyframe clipboard.
    (Dragging keys on the timeline already works.)
 3. **Effects**: more of the registry (transform, tint, directional blur), effect reordering

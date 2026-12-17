@@ -31,6 +31,9 @@ pub enum LayerKind {
         #[serde(default)]
         align: TextAlign,
     },
+    /// Another composition nested in this one, drawn at the referenced comp's size.
+    /// Self/mutual references are stopped by a recursion depth limit at render time.
+    Precomp { comp_id: Id },
 }
 
 /// Horizontal alignment of text lines inside their box.
@@ -51,6 +54,7 @@ impl LayerKind {
             LayerKind::Path { .. } => "Path",
             LayerKind::Image { .. } => "Image",
             LayerKind::Text { .. } => "Text",
+            LayerKind::Precomp { .. } => "Precomp",
         }
     }
 }
@@ -256,7 +260,7 @@ impl Comp {
     }
 
     pub fn layer_at(&self, time: f64, point: Vec2) -> Option<Id> {
-        crate::render::hit_test(self, time, point)
+        crate::render::hit_test(std::slice::from_ref(self), self, time, point)
     }
 
     /// Sets a layer's parent, refusing self-parenting and cycles.
@@ -375,7 +379,9 @@ impl Project {
             LayerKind::Rect { .. } => [0.95, 0.45, 0.35, 1.0],
             LayerKind::Ellipse { .. } => [0.35, 0.85, 0.55, 1.0],
             LayerKind::Path { .. } => [0.95, 0.75, 0.35, 1.0],
-            LayerKind::Image { .. } | LayerKind::Text { .. } => [1.0, 1.0, 1.0, 1.0],
+            LayerKind::Image { .. } | LayerKind::Text { .. } | LayerKind::Precomp { .. } => {
+                [1.0, 1.0, 1.0, 1.0]
+            }
         };
         let color = Property::new(color);
         let layer = Layer {
@@ -393,6 +399,27 @@ impl Project {
         };
         self.comp_mut().layers.push(layer);
         id
+    }
+
+    /// Hit-test against every composition (so nested precomps pick correctly).
+    pub fn layer_at(&self, time: f64, point: Vec2) -> Option<Id> {
+        crate::render::hit_test(&self.comps, self.comp(), time, point)
+    }
+
+    /// Renders the active composition, resolving precomps from the whole project.
+    pub fn render(&self, time: f64, opts: crate::render::RenderOptions) -> crate::render::Frame {
+        crate::render::render_project(self, time, opts)
+    }
+
+    /// Adds a new empty composition and returns its id.
+    pub fn add_comp(&mut self, name: impl Into<String>) -> Id {
+        let id = self.id();
+        self.comps.push(Comp::new(id, name));
+        id
+    }
+
+    pub fn comp_by_id(&self, id: Id) -> Option<&Comp> {
+        self.comps.iter().find(|c| c.id == id)
     }
 
     pub fn remove_layer(&mut self, id: Id) -> bool {

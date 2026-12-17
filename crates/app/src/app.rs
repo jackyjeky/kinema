@@ -10,15 +10,15 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2 as EVec2,
 };
 use kinema_core::{
-    tick_to_seconds, BezierPath, BezierVertex, Comp, EffectInstance, EffectKind, Frame, Id,
-    LayerKind, Mask, MaskMode, Project, Property, RenderOptions, TextAlign, Vec2,
+    tick_to_seconds, BezierPath, BezierVertex, EffectInstance, EffectKind, Frame, Id, LayerKind,
+    Mask, MaskMode, Project, Property, RenderOptions, TextAlign, Vec2,
 };
 
 /// One render job for the worker thread. `gen` increases with every request so stale
 /// results (superseded while the user was scrubbing) can be dropped on arrival.
 struct RenderRequest {
     gen: u64,
-    comp: Comp,
+    project: Project,
     time: f64,
     scale: f32,
 }
@@ -56,6 +56,7 @@ enum Edit {
     TextContent(String),
     TextAlignSet(TextAlign),
     Parent(Option<Id>),
+    PrecompComp(Id),
     InOut(f64, f64),
     PathVertex(usize, BezierVertex),
     PathAddVertex,
@@ -198,8 +199,11 @@ impl KinemaApp {
                 while let Ok(newer) = req_rx.try_recv() {
                     req = newer;
                 }
-                let frame =
-                    kinema_core::render(&req.comp, req.time, RenderOptions { scale: req.scale });
+                let frame = kinema_core::render_project(
+                    &req.project,
+                    req.time,
+                    RenderOptions { scale: req.scale },
+                );
                 if res_tx.send((req.gen, frame)).is_err() {
                     break;
                 }
@@ -305,7 +309,7 @@ impl KinemaApp {
     /// Export the current frame as a full-resolution PNG to `self.path`.
     fn export_png(&mut self) {
         let frame =
-            kinema_core::render(self.project.comp(), self.time, RenderOptions { scale: 1.0 });
+            kinema_core::render_project(&self.project, self.time, RenderOptions { scale: 1.0 });
         match frame.write_png(&self.path) {
             Ok(()) => self.status = format!("Exported PNG {}", self.path),
             Err(e) => self.status = format!("PNG export failed: {e}"),
@@ -327,7 +331,7 @@ impl KinemaApp {
         }
         for i in 0..total {
             let t = i as f64 / fps;
-            let frame = kinema_core::render(&comp, t, RenderOptions { scale: 1.0 });
+            let frame = kinema_core::render_project(&self.project, t, RenderOptions { scale: 1.0 });
             let file = format!(
                 "{}/frame_{i:04}.png",
                 self.path.trim_end_matches(['/', '\\'])
@@ -383,7 +387,7 @@ impl KinemaApp {
             let sent = self.render_tx.as_ref().is_some_and(|tx| {
                 tx.send(RenderRequest {
                     gen,
-                    comp: self.project.comp().clone(),
+                    project: self.project.clone(),
                     time: self.time,
                     scale: self.preview_scale,
                 })
@@ -575,6 +579,17 @@ impl KinemaApp {
                     });
                     ui.close_menu();
                 }
+                if ui.button("New Precomp").clicked() {
+                    self.begin_edit();
+                    let n = self.project.comps.len() + 1;
+                    let comp_id = self.project.add_comp(format!("Precomp {n}"));
+                    let id = self
+                        .project
+                        .add_layer(LayerKind::Precomp { comp_id }, format!("Precomp {n}"));
+                    self.selected = Some(id);
+                    self.frame_dirty = true;
+                    ui.close_menu();
+                }
                 if ui.button("New Path").clicked() {
                     self.add_layer(LayerKind::Path {
                         path: Property::new(BezierPath::rectangle(Vec2::new(320.0, 180.0))),
@@ -610,6 +625,22 @@ impl KinemaApp {
                 self.frame_step(1);
             }
             ui.separator();
+            // Active composition switcher (precomps are edited like any comp).
+            let active = self.project.comp().name.clone();
+            egui::ComboBox::from_id_salt("comp-switcher")
+                .selected_text(active)
+                .show_ui(ui, |ui| {
+                    for (i, c) in self.project.comps.iter().enumerate() {
+                        if ui
+                            .selectable_label(self.project.active_comp == i, &c.name)
+                            .clicked()
+                        {
+                            self.project.active_comp = i;
+                            self.selected = None;
+                            self.frame_dirty = true;
+                        }
+                    }
+                });
             let (fps, duration) = (self.project.comp().frame_rate, self.project.comp().duration);
             ui.monospace(timecode(self.time, fps));
             ui.monospace(format!(
@@ -842,6 +873,22 @@ impl KinemaApp {
                         }
                     }
                 });
+            }
+            LayerKind::Precomp { comp_id } => {
+                let current = self
+                    .project
+                    .comp_by_id(*comp_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "(missing comp)".to_string());
+                egui::ComboBox::from_label("Source comp")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for c in &self.project.comps {
+                            if ui.selectable_label(c.id == *comp_id, &c.name).clicked() {
+                                edits.push(Edit::PrecompComp(c.id));
+                            }
+                        }
+                    });
             }
             LayerKind::Solid => {}
         }
@@ -1117,6 +1164,11 @@ impl KinemaApp {
         for e in edits {
             match e {
                 Edit::Parent(p) => parent_edit = Some(p),
+                Edit::PrecompComp(cid) => {
+                    if matches!(layer.kind, LayerKind::Precomp { .. }) {
+                        layer.kind = LayerKind::Precomp { comp_id: cid };
+                    }
+                }
                 Edit::Scalar(p, v) => match p {
                     Prop::Rotation => layer.transform.rotation.write(time, v),
                     Prop::Opacity => layer.transform.opacity.write(time, v),
@@ -1430,7 +1482,7 @@ impl KinemaApp {
                                 .collect(),
                         ));
                     }
-                    LayerKind::Solid => {}
+                    LayerKind::Solid | LayerKind::Precomp { .. } => {}
                 }
                 let mut all_keys: Vec<f64> = props
                     .iter()
@@ -1586,7 +1638,7 @@ impl KinemaApp {
                     (p.x - image_rect.min.x) / scale,
                     (p.y - image_rect.min.y) / scale,
                 );
-                self.selected = self.project.comp().layer_at(self.time, comp_point);
+                self.selected = self.project.layer_at(self.time, comp_point);
             }
         }
         // Direct manipulation: dragging a layer in the viewer moves its Position
@@ -1597,7 +1649,7 @@ impl KinemaApp {
                     (p.x - image_rect.min.x) / scale,
                     (p.y - image_rect.min.y) / scale,
                 );
-                if let Some(hit) = self.project.comp().layer_at(self.time, comp_point) {
+                if let Some(hit) = self.project.layer_at(self.time, comp_point) {
                     self.selected = Some(hit);
                 }
             }
