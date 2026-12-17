@@ -145,6 +145,15 @@ fn coverage(kind: &LayerKind, local: Vec2, time: f64) -> f32 {
                 0.0
             }
         }
+        LayerKind::Text { box_size, .. } => {
+            let s = box_size.at(time);
+            let (hx, hy) = (s.x.abs() / 2.0, s.y.abs() / 2.0);
+            if local.x.abs() <= hx && local.y.abs() <= hy {
+                1.0
+            } else {
+                0.0
+            }
+        }
         LayerKind::Path { path } => {
             let poly = path.at(time).flatten();
             if point_in_polygon(local, &poly) {
@@ -187,6 +196,167 @@ impl Default for RenderOptions {
     }
 }
 
+/// First usable system font found (desktop MVP; Android will bundle a font instead).
+/// Override with the `KINEMA_FONT_PATH` environment variable.
+pub fn default_font_path() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    if let Ok(p) = std::env::var("KINEMA_FONT_PATH") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        for name in ["arial.ttf", "segoeui.ttf", "calibri.ttf"] {
+            candidates.push(PathBuf::from(&windir).join("Fonts").join(name));
+        }
+    }
+    for p in [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/Library/Fonts/Arial.ttf",
+    ] {
+        candidates.push(PathBuf::from(p));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn load_font() -> Option<&'static fontdue::Font> {
+    static FONT: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        let path = default_font_path()?;
+        let bytes = std::fs::read(path).ok()?;
+        fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
+    })
+    .as_ref()
+}
+
+fn measure_text(font: &fontdue::Font, s: &str, px: f32) -> f32 {
+    s.chars().map(|c| font.metrics(c, px).advance_width).sum()
+}
+
+/// Split `s` into the longest prefix fitting `max_w` (at least one char) and the rest.
+fn split_at_width<'a>(font: &fontdue::Font, s: &'a str, px: f32, max_w: f32) -> (&'a str, &'a str) {
+    let mut w = 0.0_f32;
+    let mut split = s.char_indices().nth(1).map(|(i, _)| i).unwrap_or(s.len());
+    for (i, c) in s.char_indices() {
+        let cw = font.metrics(c, px).advance_width;
+        if w + cw > max_w {
+            break;
+        }
+        w += cw;
+        split = i + c.len_utf8();
+    }
+    s.split_at(split)
+}
+
+/// Word-wrap `content` into lines (hard-breaking words wider than the box).
+fn wrap_text(font: &fontdue::Font, content: &str, px: f32, box_w: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for para in content.split('\n') {
+        let mut cur = String::new();
+        let mut cur_w = 0.0_f32;
+        for word in para.split(' ').filter(|w| !w.is_empty()) {
+            let mut rest = word;
+            loop {
+                if cur.is_empty() {
+                    if box_w > 0.0 && measure_text(font, rest, px) > box_w {
+                        let (head, tail) = split_at_width(font, rest, px, box_w);
+                        lines.push(head.to_string());
+                        rest = tail;
+                        continue;
+                    }
+                    cur = rest.to_string();
+                    cur_w = measure_text(font, &cur, px);
+                    break;
+                }
+                let need = measure_text(font, " ", px) + measure_text(font, rest, px);
+                if box_w > 0.0 && cur_w + need > box_w {
+                    lines.push(std::mem::take(&mut cur));
+                    cur_w = 0.0;
+                    continue;
+                }
+                cur.push(' ');
+                cur.push_str(rest);
+                cur_w += need;
+                break;
+            }
+        }
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// Rasterize text into an alpha atlas (aw x ah, local box pixels).
+fn text_atlas(
+    font: &fontdue::Font,
+    content: &str,
+    px: f32,
+    box_size: Vec2,
+    align: crate::project::TextAlign,
+) -> Option<(Vec<f32>, u32, u32)> {
+    use crate::project::TextAlign;
+    let bw = if box_size.x.is_finite() {
+        box_size.x.abs()
+    } else {
+        0.0
+    };
+    let bh = if box_size.y.is_finite() {
+        box_size.y.abs()
+    } else {
+        0.0
+    };
+    if bw <= 0.0 || bh <= 0.0 {
+        return None;
+    }
+    let aw = (bw.round() as u32).clamp(1, 4096);
+    let ah = (bh.round() as u32).clamp(1, 4096);
+    let mut atlas = vec![0.0_f32; (aw * ah) as usize];
+    let lm = font.horizontal_line_metrics(px);
+    let ascent = lm.as_ref().map_or(px * 0.8, |m| m.ascent);
+    let line_h = lm.as_ref().map_or(px * 1.2, |m| m.new_line_size).max(1.0);
+    let lines = wrap_text(font, content, px, bw);
+    for (i, line) in lines.iter().enumerate() {
+        let baseline = ascent + i as f32 * line_h;
+        let line_w = measure_text(font, line, px);
+        let mut pen = match align {
+            TextAlign::Left => 0.0,
+            TextAlign::Center => ((bw - line_w) / 2.0).max(0.0),
+            TextAlign::Right => (bw - line_w).max(0.0),
+        };
+        for ch in line.chars() {
+            let (m, bmp) = font.rasterize(ch, px);
+            let gx = pen + m.xmin as f32;
+            let gy_top = baseline - m.ymin as f32 - m.height as f32;
+            for row in 0..m.height {
+                let ay = gy_top.round() as i32 + row as i32;
+                if ay < 0 || ay >= ah as i32 {
+                    continue;
+                }
+                for col in 0..m.width {
+                    let ax = gx.round() as i32 + col as i32;
+                    if ax < 0 || ax >= aw as i32 {
+                        continue;
+                    }
+                    let Some(&cov) = bmp.get(row * m.width + col) else {
+                        continue;
+                    };
+                    let idx = (ay as u32 * aw + ax as u32) as usize;
+                    atlas[idx] = atlas[idx].max(cov as f32 / 255.0);
+                }
+            }
+            pen += m.advance_width;
+        }
+    }
+    Some((atlas, aw, ah))
+}
+
 fn build_path(p: &crate::path::BezierPath) -> Option<tiny_skia::Path> {
     if p.vertices.len() < 2 {
         return None;
@@ -222,6 +392,7 @@ fn fill_shape(
     w: u32,
     h: u32,
     opacity: f32,
+    tint: [f32; 4],
 ) {
     match &layer.kind {
         LayerKind::Solid => {
@@ -325,6 +496,68 @@ fn fill_shape(
                     for c in 0..3 {
                         let src = px[c] as f32 * a_norm * opacity;
                         d[c] = (src + d[c] as f32 * inv_sa).round().clamp(0.0, 255.0) as u8;
+                    }
+                    d[3] = (sa * 255.0 + d[3] as f32 * inv_sa)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        LayerKind::Text {
+            content,
+            font_size,
+            box_size,
+            align,
+        } => {
+            let px = font_size.at(time);
+            let bv = box_size.at(time);
+            let (bw, bh) = (bv.x.abs(), bv.y.abs());
+            if !px.is_finite() || px <= 0.0 || bw <= 0.0 || bh <= 0.0 {
+                return;
+            }
+            let Some(font) = load_font() else { return };
+            let Some((atlas, aw, ah)) = text_atlas(font, content, px, bv, *align) else {
+                return;
+            };
+            let Some(inv) = transform.invert() else {
+                return;
+            };
+            let tc = [
+                channel(tint[0]),
+                channel(tint[1]),
+                channel(tint[2]),
+                channel(tint[3]),
+            ];
+            if tc[3] <= 0.0 {
+                return;
+            }
+            let (tw, th) = (target.width(), target.height());
+            let data = target.data_mut();
+            for y in 0..th {
+                for x in 0..tw {
+                    let mut pt = tiny_skia::Point::from_xy(x as f32 + 0.5, y as f32 + 0.5);
+                    inv.map_point(&mut pt);
+                    if pt.x.abs() > bw / 2.0 || pt.y.abs() > bh / 2.0 {
+                        continue;
+                    }
+                    let ax = (pt.x + bw / 2.0).floor().clamp(0.0, (aw - 1) as f32) as u32;
+                    let ay = (pt.y + bh / 2.0).floor().clamp(0.0, (ah - 1) as f32) as u32;
+                    let Some(&alpha) = atlas.get((ay * aw + ax) as usize) else {
+                        continue;
+                    };
+                    let sa = alpha * tc[3];
+                    if sa <= 0.0 {
+                        continue;
+                    }
+                    let base = ((y * tw + x) * 4) as usize;
+                    let Some(d) = data.get_mut(base..base + 4) else {
+                        continue;
+                    };
+                    let inv_sa = 1.0 - sa;
+                    for c in 0..3 {
+                        d[c] = (tc[c] * sa * 255.0 + d[c] as f32 * inv_sa)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
                     }
                     d[3] = (sa * 255.0 + d[3] as f32 * inv_sa)
                         .round()
@@ -548,6 +781,7 @@ pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
                 w,
                 h,
                 opacity,
+                [lc[0], lc[1], lc[2], lc[3] * opacity],
             );
         } else if let Some(mut layer_pix) = Pixmap::new(rw, rh) {
             fill_shape(
@@ -560,6 +794,7 @@ pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
                 w,
                 h,
                 opacity,
+                [lc[0], lc[1], lc[2], lc[3] * opacity],
             );
             let factor = mask_factor(layer, time, transform, rw, rh, scale);
             let src = layer_pix.data().to_vec();

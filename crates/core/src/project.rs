@@ -22,6 +22,24 @@ pub enum LayerKind {
     /// Android AssetStore), drawn into this animatable size, centred on local (0,0).
     /// The layer colour is ignored for image layers.
     Image { asset: String, size: Property<Vec2> },
+    /// A text block: `content` wrapped into `box_size` (animatable), drawn with the
+    /// layer colour at `font_size` (animatable, in local pixels).
+    Text {
+        content: String,
+        font_size: Property<f32>,
+        box_size: Property<Vec2>,
+        #[serde(default)]
+        align: TextAlign,
+    },
+}
+
+/// Horizontal alignment of text lines inside their box.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
 }
 
 impl LayerKind {
@@ -32,6 +50,7 @@ impl LayerKind {
             LayerKind::Ellipse { .. } => "Ellipse",
             LayerKind::Path { .. } => "Path",
             LayerKind::Image { .. } => "Image",
+            LayerKind::Text { .. } => "Text",
         }
     }
 }
@@ -246,7 +265,7 @@ impl Project {
             LayerKind::Rect { .. } => [0.95, 0.45, 0.35, 1.0],
             LayerKind::Ellipse { .. } => [0.35, 0.85, 0.55, 1.0],
             LayerKind::Path { .. } => [0.95, 0.75, 0.35, 1.0],
-            LayerKind::Image { .. } => [1.0, 1.0, 1.0, 1.0],
+            LayerKind::Image { .. } | LayerKind::Text { .. } => [1.0, 1.0, 1.0, 1.0],
         };
         let color = Property::new(color);
         let layer = Layer {

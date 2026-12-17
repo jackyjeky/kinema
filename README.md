@@ -26,12 +26,14 @@ Delete removes the selected layer, Esc pauses.
 ## What works (MVP)
 
 - Compositions (size, frame rate, duration, background) with a layer list.
-- Solid, rectangle, ellipse, bezier-path and image (PNG/JPEG file) layers, with Anchor Point, Position, Scale,
+- Solid, rectangle, ellipse, bezier-path, image (PNG/JPEG file) and text layers, with Anchor Point, Position, Scale,
   Rotation, Opacity, Colour, shape Size and Path all animatable: the `K` button keys the
   property at the playhead, keys show as dots in the Timeline and can be clicked to jump to
   them. Path vertices (position and in/out tangents) are editable in the properties panel.
   Layers can be dragged directly in the Viewer (writes Position keys) and In/Out points are
   editable numerically.
+- Text layers with editable content, animatable font size and box size, word wrap and
+  Left/Center/Right alignment (rasterized with fontdue from a system font).
 - Per-layer bezier masks (Add / Subtract / Intersect, inverted, animatable opacity, feather),
   applied in the renderer and respected by picking.
 - Linear, Hold, Ease and cubic-Bezier key interpolation.
@@ -51,8 +53,8 @@ are refused with an explanation instead of being misread.
 
 ## Roadmap
 
-1. **Editing depth**: pen tool in the Viewer, text layers, parenting, precompositions,
-   timeline trimming / keyframe dragging. (Masks and image layers already work.)
+1. **Editing depth**: pen tool in the Viewer, parenting, precompositions, timeline trimming /
+   keyframe dragging. (Masks, image and text layers already work.)
 2. **Keyframes**: easing handle editing in the UI and a graph editor, keyframe clipboard.
 3. **Effects**: an effect registry, starting with blur, colour and transform effects.
 4. **Export**: video (MP4/WebM) through the platform encoder; PNG export already works.

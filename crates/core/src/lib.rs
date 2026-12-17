@@ -12,8 +12,9 @@ pub mod render;
 pub mod types;
 
 pub use path::{BezierPath, BezierVertex};
-pub use project::{Comp, Layer, LayerKind, Mask, MaskMode, Project, Transform};
+pub use project::{Comp, Layer, LayerKind, Mask, MaskMode, Project, TextAlign, Transform};
 pub use property::{Animatable, Interpolation, Key, Property};
+pub use render::default_font_path;
 pub use render::{render, Frame, RenderOptions};
 pub use types::{seconds_to_tick, tick_to_seconds, Id, Tick, Vec2, TICKS_PER_SECOND};
 
@@ -447,6 +448,43 @@ mod tests {
             c.layer_at(0.0, Vec2::new(50.0, 50.0)),
             Some(11),
             "image picks like a rect"
+        );
+    }
+
+    #[test]
+    fn a_text_layer_draws_glyphs_in_its_box() {
+        if crate::render::default_font_path().is_none() {
+            return; // no system font on this machine: rendering is a no-op by design
+        }
+        let mut c = rect_comp();
+        c.layers.clear();
+        c.layers.push(Layer {
+            id: 12,
+            name: "Text 1".into(),
+            kind: LayerKind::Text {
+                content: "A".into(),
+                font_size: Property::new(48.0),
+                box_size: Property::new(Vec2::new(100.0, 100.0)),
+                align: TextAlign::Center,
+            },
+            color: Property::new([1.0, 1.0, 1.0, 1.0]),
+            transform: Transform::at(Vec2::new(50.0, 50.0)),
+            in_point: 0.0,
+            out_point: 5.0,
+            enabled: true,
+            masks: Vec::new(),
+        });
+        let f = render(&c, 0.0, RenderOptions::default());
+        let inked = (0..100_u32)
+            .flat_map(|y| (0..100_u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| f.pixel(x, y) != [0, 0, 0, 255])
+            .count();
+        assert!(inked > 20, "the glyph should ink pixels, got {inked}");
+        assert_eq!(f.pixel(2, 2), [0, 0, 0, 255], "corner stays background");
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(50.0, 50.0)),
+            Some(12),
+            "text picks by its box"
         );
     }
 

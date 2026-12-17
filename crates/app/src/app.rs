@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 use kinema_core::{
     tick_to_seconds, BezierPath, BezierVertex, Comp, Frame, Id, LayerKind, Mask, MaskMode, Project,
-    Property, RenderOptions, Vec2,
+    Property, RenderOptions, TextAlign, Vec2,
 };
 
 /// One render job for the worker thread. `gen` increases with every request so stale
@@ -41,6 +41,8 @@ enum Prop {
     Color,
     Size,
     Path,
+    FontSize,
+    TextBox,
 }
 
 /// One edit the properties panel collected: applied after its rows are drawn, so the undo
@@ -49,6 +51,8 @@ enum Edit {
     Scalar(Prop, f32),
     Vec2(Prop, Vec2),
     Color([f32; 4]),
+    TextContent(String),
+    TextAlignSet(TextAlign),
     InOut(f64, f64),
     PathVertex(usize, BezierVertex),
     PathAddVertex,
@@ -482,6 +486,15 @@ impl KinemaApp {
                     self.dialog = Dialog::AddImage;
                     ui.close_menu();
                 }
+                if ui.button("New Text").clicked() {
+                    self.add_layer(LayerKind::Text {
+                        content: "Text".to_string(),
+                        font_size: Property::new(72.0),
+                        box_size: Property::new(Vec2::new(480.0, 160.0)),
+                        align: TextAlign::Left,
+                    });
+                    ui.close_menu();
+                }
                 if ui.button("New Path").clicked() {
                     self.add_layer(LayerKind::Path {
                         path: Property::new(BezierPath::rectangle(Vec2::new(320.0, 180.0))),
@@ -699,6 +712,46 @@ impl KinemaApp {
                     });
                 }
             }
+            LayerKind::Text {
+                content,
+                font_size,
+                box_size,
+                align,
+            } => {
+                let mut text = content.clone();
+                if ui
+                    .add(egui::TextEdit::multiline(&mut text).desired_width(220.0))
+                    .changed()
+                {
+                    edits.push(Edit::TextContent(text));
+                }
+                edits.extend(scalar_row(
+                    ui,
+                    "Font size",
+                    Prop::FontSize,
+                    font_size.at(t),
+                    font_size.animated(),
+                ));
+                edits.extend(vec2_row(
+                    ui,
+                    "Text box",
+                    Prop::TextBox,
+                    box_size.at(t),
+                    box_size.animated(),
+                ));
+                ui.horizontal(|ui| {
+                    ui.label("Align");
+                    for (label, mode) in [
+                        ("Left", TextAlign::Left),
+                        ("Center", TextAlign::Center),
+                        ("Right", TextAlign::Right),
+                    ] {
+                        if ui.selectable_label(*align == mode, label).clicked() {
+                            edits.push(Edit::TextAlignSet(mode));
+                        }
+                    }
+                });
+            }
             LayerKind::Solid => {}
         }
         if let LayerKind::Image { asset, .. } = &layer.kind {
@@ -861,6 +914,11 @@ impl KinemaApp {
                 Edit::Scalar(p, v) => match p {
                     Prop::Rotation => layer.transform.rotation.write(time, v),
                     Prop::Opacity => layer.transform.opacity.write(time, v),
+                    Prop::FontSize => {
+                        if let LayerKind::Text { font_size, .. } = &mut layer.kind {
+                            font_size.write(time, v.max(0.0));
+                        }
+                    }
                     _ => {}
                 },
                 Edit::Vec2(p, v) => match p {
@@ -873,9 +931,24 @@ impl KinemaApp {
                         | LayerKind::Image { size, .. } => size.write(time, v),
                         _ => {}
                     },
+                    Prop::TextBox => {
+                        if let LayerKind::Text { box_size, .. } = &mut layer.kind {
+                            box_size.write(time, v);
+                        }
+                    }
                     _ => {}
                 },
                 Edit::Color(c) => layer.color.write(time, c),
+                Edit::TextContent(s) => {
+                    if let LayerKind::Text { content, .. } = &mut layer.kind {
+                        *content = s;
+                    }
+                }
+                Edit::TextAlignSet(mode) => {
+                    if let LayerKind::Text { align, .. } = &mut layer.kind {
+                        *align = mode;
+                    }
+                }
                 Edit::MaskAdd => {
                     if let Some(mid) = new_mask_id.take() {
                         let name = format!("Mask {}", layer.masks.len() + 1);
@@ -966,6 +1039,16 @@ impl KinemaApp {
                     Prop::Rotation => layer.transform.rotation.toggle_key(time),
                     Prop::Opacity => layer.transform.opacity.toggle_key(time),
                     Prop::Color => layer.color.toggle_key(time),
+                    Prop::FontSize => {
+                        if let LayerKind::Text { font_size, .. } = &mut layer.kind {
+                            font_size.toggle_key(time);
+                        }
+                    }
+                    Prop::TextBox => {
+                        if let LayerKind::Text { box_size, .. } = &mut layer.kind {
+                            box_size.toggle_key(time);
+                        }
+                    }
                     Prop::Size => match &mut layer.kind {
                         LayerKind::Rect { size }
                         | LayerKind::Ellipse { size }
@@ -1063,6 +1146,28 @@ impl KinemaApp {
                         "Path",
                         path.keys.iter().map(|k| tick_to_seconds(k.time)).collect(),
                     )),
+                    LayerKind::Text {
+                        font_size,
+                        box_size,
+                        ..
+                    } => {
+                        props.push((
+                            "FontSize",
+                            font_size
+                                .keys
+                                .iter()
+                                .map(|k| tick_to_seconds(k.time))
+                                .collect(),
+                        ));
+                        props.push((
+                            "TextBox",
+                            box_size
+                                .keys
+                                .iter()
+                                .map(|k| tick_to_seconds(k.time))
+                                .collect(),
+                        ));
+                    }
                     LayerKind::Solid => {}
                 }
                 for (_, keys) in &props {
