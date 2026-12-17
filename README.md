@@ -62,6 +62,23 @@ Project files carry a `schema_version` (currently 2; key times are integer ticks
 seconds) and v1 files (static colour/size) are migrated on load; files from a newer Kinema
 are refused with an explanation instead of being misread.
 
+## Android
+
+The editor is written to run on Android unchanged: `crates/app` is a `cdylib` exposing
+`android_main` (through `android-activity` / `game-activity`), and `crates/core` has no GUI
+dependency. Building needs the Android SDK + NDK on the machine (not needed just to use or
+test the desktop app):
+
+```sh
+cargo install cargo-ndk
+rustup target add aarch64-linux-android
+cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release
+```
+
+Then a small Gradle project with a `MainActivity` extending `GameActivity` (loading
+`kinema_app`) packages the APK. That wrapper project is the remaining Android piece; the
+Rust side already compiles for `aarch64-linux-android` up to the NDK C toolchain.
+
 ## Roadmap
 
 1. **Editing depth**: shape groups, mask drawing with the pen. (Pen tool, parenting and

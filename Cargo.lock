@@ -150,6 +150,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys 0.6.0+11769913",
  "num_enum",
+ "simd_cesu8",
  "thiserror 2.0.21",
 ]
 
@@ -1679,6 +1680,7 @@ dependencies = [
  "egui",
  "kinema-core",
  "serde_json",
+ "winit",
 ]
 
 [[package]]

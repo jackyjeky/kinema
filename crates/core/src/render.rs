@@ -291,6 +291,9 @@ pub fn default_font_path() -> Option<std::path::PathBuf> {
         }
     }
     for p in [
+        // Android's system fonts (read through the app sandbox is allowed for /system).
+        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/Roboto.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",

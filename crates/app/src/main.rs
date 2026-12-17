@@ -3,6 +3,12 @@
 use eframe::egui;
 use kinema_app::app::KinemaApp;
 
+// On Android the entry point is `kinema_app::android_main` in the library (cdylib);
+// this empty main only exists so the binary target still links there.
+#[cfg(target_os = "android")]
+fn main() {}
+
+#[cfg(not(target_os = "android"))]
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

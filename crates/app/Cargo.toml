@@ -5,8 +5,16 @@ edition.workspace = true
 license.workspace = true
 description = "Kinema's desktop and Android UI (egui)"
 
+[lib]
+# cdylib so `cargo ndk` can package libkinema_app.so for Android; rlib for the desktop binary.
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
 kinema-core = { path = "../core" }
 serde_json.workspace = true
 egui.workspace = true
 eframe.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { workspace = true, features = ["android-game-activity"] }
+winit = "0.30"
