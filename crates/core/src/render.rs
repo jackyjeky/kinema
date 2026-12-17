@@ -266,11 +266,33 @@ fn point_in_polygon(p: Vec2, poly: &[Vec2]) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub struct RenderOptions {
     pub scale: f32,
+    /// Average several subframes per layer (motion blur), or None for none.
+    pub motion_blur: Option<MotionBlur>,
+}
+
+/// Motion blur settings: the shutter open fraction of a frame interval (AE's 180 degree
+/// shutter is 0.5) and how many subframes to average (capped at 16 when rendering).
+#[derive(Clone, Copy, Debug)]
+pub struct MotionBlur {
+    pub shutter: f32,
+    pub samples: u32,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { scale: 1.0 }
+        Self {
+            scale: 1.0,
+            motion_blur: None,
+        }
+    }
+}
+
+impl RenderOptions {
+    pub fn at_scale(scale: f32) -> Self {
+        Self {
+            scale,
+            ..Self::default()
+        }
     }
 }
 
@@ -662,9 +684,7 @@ fn fill_shape(
                 comps,
                 sub,
                 time,
-                RenderOptions {
-                    scale: target.width() as f32 / sw,
-                },
+                RenderOptions::at_scale(target.width() as f32 / sw),
                 depth + 1,
             );
             let (iw, ih) = (sub_frame.width, sub_frame.height);
@@ -1250,14 +1270,17 @@ fn render_comps(comps: &[Comp], comp: &Comp, time: f64, opts: RenderOptions, dep
         }
         // World matrix (own transform inside its parents'), preview scale folded in.
         // The hit-test inverts this exact matrix, so pixels and picking always agree.
-        let world = world_transform(comp, layer, time);
-        let a = world.m.x_axis.x * scale;
-        let b = world.m.x_axis.y * scale;
-        let c = world.m.y_axis.x * scale;
-        let d = world.m.y_axis.y * scale;
-        let e = world.t.x * scale;
-        let f = world.t.y * scale;
-        let transform = Transform::from_row(a, b, c, d, e, f);
+        let to_transform = |world: Affine| {
+            Transform::from_row(
+                world.m.x_axis.x * scale,
+                world.m.x_axis.y * scale,
+                world.m.y_axis.x * scale,
+                world.m.y_axis.y * scale,
+                world.t.x * scale,
+                world.t.y * scale,
+            )
+        };
+        let transform = to_transform(world_transform(comp, layer, time));
 
         let mut paint = Paint::default();
         let lc = layer.color.at(time);
@@ -1268,7 +1291,17 @@ fn render_comps(comps: &[Comp], comp: &Comp, time: f64, opts: RenderOptions, dep
         let has_effects = layer.effects.iter().any(|e| e.enabled);
         let has_blend = layer.blend != crate::project::BlendMode::Normal;
         let has_matte = layer.matte.is_some();
-        if !has_masks && !has_effects && !has_blend && !has_matte {
+        // Averaging subframes needs the offscreen path.
+        let motion = opts
+            .motion_blur
+            .filter(|m| m.samples > 0 && comp.frame_rate.is_finite() && comp.frame_rate > 0.0)
+            .map(|m| {
+                (
+                    m.samples.clamp(1, 16) as usize,
+                    m.shutter.clamp(0.0, 1.0) as f64 / comp.frame_rate,
+                )
+            });
+        if !has_masks && !has_effects && !has_blend && !has_matte && motion.is_none() {
             fill_shape(
                 &mut pixmap,
                 comps,
@@ -1284,20 +1317,59 @@ fn render_comps(comps: &[Comp], comp: &Comp, time: f64, opts: RenderOptions, dep
                 depth,
             );
         } else if let Some(mut layer_pix) = Pixmap::new(rw, rh) {
-            fill_shape(
-                &mut layer_pix,
-                comps,
-                layer,
-                time,
-                transform,
-                ts,
-                &paint,
-                w,
-                h,
-                opacity,
-                [lc[0], lc[1], lc[2], lc[3] * opacity],
-                depth,
-            );
+            if let Some((n, shutter)) = motion {
+                // Motion blur: average n subframes spread over the shutter interval.
+                let mut acc = vec![0.0_f32; (rw * rh * 4) as usize];
+                for s in 0..n {
+                    let t = if n == 1 {
+                        time
+                    } else {
+                        time + ((s as f64 / (n - 1) as f64) - 0.5) * shutter
+                    };
+                    let Some(mut sub) = Pixmap::new(rw, rh) else {
+                        break;
+                    };
+                    let tr = to_transform(world_transform(comp, layer, t));
+                    fill_shape(
+                        &mut sub,
+                        comps,
+                        layer,
+                        t,
+                        tr,
+                        ts,
+                        &paint,
+                        w,
+                        h,
+                        opacity,
+                        [lc[0], lc[1], lc[2], lc[3] * opacity],
+                        depth,
+                    );
+                    for (a, px) in acc.iter_mut().zip(sub.data()) {
+                        *a += *px as f32;
+                    }
+                }
+                let inv = 1.0 / n.max(1) as f32;
+                for (i, a) in acc.iter().enumerate() {
+                    if let Some(d) = layer_pix.data_mut().get_mut(i) {
+                        *d = (a * inv).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            } else {
+                fill_shape(
+                    &mut layer_pix,
+                    comps,
+                    layer,
+                    time,
+                    transform,
+                    ts,
+                    &paint,
+                    w,
+                    h,
+                    opacity,
+                    [lc[0], lc[1], lc[2], lc[3] * opacity],
+                    depth,
+                );
+            }
             // Drop shadows are cast from the pristine layer alpha, under the layer.
             let mut shadows: Vec<Vec<u8>> = Vec::new();
             for fx in layer.effects.iter().filter(|e| e.enabled) {

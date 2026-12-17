@@ -22,6 +22,7 @@ struct RenderRequest {
     project: Project,
     time: f64,
     scale: f32,
+    motion_blur: Option<kinema_core::MotionBlur>,
 }
 
 /// What a layers-panel row asks for, applied after the list is drawn.
@@ -233,6 +234,8 @@ pub struct KinemaApp {
     pen_vertex: Option<usize>,
     /// Preview resolution fed to the renderer (1.0 = full, 0.5 = half, 0.25 = quarter).
     preview_scale: f32,
+    /// Motion blur in the preview (8 subframes, 180-degree shutter).
+    motion_blur: bool,
     render_tx: Option<Sender<RenderRequest>>,
     render_rx: Option<Receiver<(u64, Frame)>>,
     render_gen: u64,
@@ -266,7 +269,10 @@ impl KinemaApp {
                 let frame = kinema_core::render_project(
                     &req.project,
                     req.time,
-                    RenderOptions { scale: req.scale },
+                    RenderOptions {
+                        scale: req.scale,
+                        motion_blur: req.motion_blur,
+                    },
                 );
                 if res_tx.send((req.gen, frame)).is_err() {
                     break;
@@ -291,6 +297,7 @@ impl KinemaApp {
             tool: Tool::Select,
             pen_vertex: None,
             preview_scale: 1.0,
+            motion_blur: false,
             render_tx,
             render_rx,
             render_gen: 0,
@@ -309,6 +316,17 @@ impl KinemaApp {
     }
 
     // ------------------------------------------------------------ state helpers
+
+    fn motion_blur_setting(&self) -> Option<kinema_core::MotionBlur> {
+        if self.motion_blur {
+            Some(kinema_core::MotionBlur {
+                shutter: 0.5,
+                samples: 8,
+            })
+        } else {
+            None
+        }
+    }
 
     fn seek(&mut self, time: f64) {
         self.time = time.clamp(0.0, self.project.comp().duration);
@@ -383,7 +401,7 @@ impl KinemaApp {
     /// Export the current frame as a full-resolution PNG to `self.path`.
     fn export_png(&mut self) {
         let frame =
-            kinema_core::render_project(&self.project, self.time, RenderOptions { scale: 1.0 });
+            kinema_core::render_project(&self.project, self.time, RenderOptions::at_scale(1.0));
         match frame.write_png(&self.path) {
             Ok(()) => self.status = format!("Exported PNG {}", self.path),
             Err(e) => self.status = format!("PNG export failed: {e}"),
@@ -405,7 +423,7 @@ impl KinemaApp {
         }
         for i in 0..total {
             let t = i as f64 / fps;
-            let frame = kinema_core::render_project(&self.project, t, RenderOptions { scale: 1.0 });
+            let frame = kinema_core::render_project(&self.project, t, RenderOptions::at_scale(1.0));
             let file = format!(
                 "{}/frame_{i:04}.png",
                 self.path.trim_end_matches(['/', '\\'])
@@ -430,7 +448,7 @@ impl KinemaApp {
         }
         let total = ((duration * fps).round() as usize).min(10_000);
         let frames = (0..total).map(|i| {
-            kinema_core::render_project(&self.project, i as f64 / fps, RenderOptions { scale: 1.0 })
+            kinema_core::render_project(&self.project, i as f64 / fps, RenderOptions::at_scale(1.0))
         });
         match kinema_core::export_mp4(&self.path, w, h, fps, frames) {
             Ok(n) => self.status = format!("Exported {n} frames to {}", self.path),
@@ -450,7 +468,7 @@ impl KinemaApp {
         }
         let total = ((duration * fps).round() as usize).min(10_000);
         let frames = (0..total).map(|i| {
-            kinema_core::render_project(&self.project, i as f64 / fps, RenderOptions { scale: 1.0 })
+            kinema_core::render_project(&self.project, i as f64 / fps, RenderOptions::at_scale(1.0))
         });
         match kinema_core::export_webm(&self.path, w, h, fps, frames) {
             Ok(n) => self.status = format!("Exported {n} frames to {}", self.path),
@@ -506,6 +524,7 @@ impl KinemaApp {
                     project: self.project.clone(),
                     time: self.time,
                     scale: self.preview_scale,
+                    motion_blur: self.motion_blur_setting(),
                 })
                 .is_ok()
             });
@@ -518,6 +537,7 @@ impl KinemaApp {
                     self.time,
                     RenderOptions {
                         scale: self.preview_scale,
+                        motion_blur: self.motion_blur_setting(),
                     },
                 ));
                 self.texture_dirty = true;
@@ -842,6 +862,14 @@ impl KinemaApp {
                     self.preview_scale = scale;
                     self.frame_dirty = true;
                 }
+            }
+            if ui
+                .selectable_label(self.motion_blur, "MB")
+                .on_hover_text("Motion blur in the preview (8 samples)")
+                .clicked()
+            {
+                self.motion_blur = !self.motion_blur;
+                self.frame_dirty = true;
             }
             ui.separator();
             ui.label(&self.status);

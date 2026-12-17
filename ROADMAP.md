@@ -49,7 +49,7 @@ is not the goal (and not realistic); "covers the common workflow well" is.
 - [ ] Shape groups and shape operators (merge, trim paths, repeater)
 - [ ] Text shaping and kerning (cosmic-text / rustybuzz), font picker, text animators
 - [ ] Audio import, waveform and synced playback
-- [ ] Motion blur (shutter angle / samples)
+- [x] Motion blur (subframe averaging; preview toggle with 8 samples, 180-degree shutter)
 - [ ] 3D layers, camera and lights
 - [ ] Expressions (sandboxed interpreter)
 - [ ] Motion tracking and stabilisation

@@ -28,9 +28,10 @@ to be identical to it: it aims to cover the common 2D motion-graphics workflow w
 | Value graph editor with draggable easing handles | Done |
 | Viewer gizmo (move / scale / rotate), zoom to cursor, pan | Done |
 | Preview resolution, background render worker | Done |
+| Motion blur (subframe averaging, preview toggle) | Done |
 | Export: PNG, PNG sequence, MP4, WebM with alpha (desktop) | Done |
 | Android APK, touch gestures (pinch / pan), touch-first buttons | Working, improving |
-| Shape groups, text shaping, audio, motion blur, 3D, expressions, tracker | Planned |
+| Shape groups, text shaping, audio, 3D, expressions, tracker | Planned |
 
 See [ROADMAP.md](ROADMAP.md) for the staged plan and what is left.
 

@@ -19,7 +19,8 @@ pub use project::{
 pub use property::{Animatable, Interpolation, Key, Property};
 pub use render::default_font_path;
 pub use render::{
-    export_mp4, export_webm, render, render_project, world_transform, Affine, Frame, RenderOptions,
+    export_mp4, export_webm, render, render_project, world_transform, Affine, Frame, MotionBlur,
+    RenderOptions,
 };
 pub use types::{seconds_to_tick, tick_to_seconds, Id, Tick, Vec2, TICKS_PER_SECOND};
 
@@ -259,7 +260,7 @@ mod tests {
 
     #[test]
     fn preview_scale_shrinks_the_frame() {
-        let f = render(&rect_comp(), 0.0, RenderOptions { scale: 0.5 });
+        let f = render(&rect_comp(), 0.0, RenderOptions::at_scale(0.5));
         assert_eq!((f.width, f.height), (50, 50));
         assert_eq!(f.pixel(25, 25), [255, 0, 0, 255], "centre stays centred");
     }
@@ -940,6 +941,44 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn motion_blur_smears_a_moving_layer() {
+        let mut c = rect_comp(); // 20x20 red at 50,50
+        c.frame_rate = 4.0; // a slow frame rate makes the per-frame motion big enough to see
+        c.layers[0]
+            .transform
+            .position
+            .key(0.0, Vec2::new(30.0, 50.0));
+        c.layers[0]
+            .transform
+            .position
+            .key(1.0, Vec2::new(70.0, 50.0));
+        let sharp = render(&c, 0.5, RenderOptions::default());
+        let blurred = render(
+            &c,
+            0.5,
+            RenderOptions {
+                scale: 1.0,
+                motion_blur: Some(MotionBlur {
+                    shutter: 0.5,
+                    samples: 8,
+                }),
+            },
+        );
+        // At t=0.5 the layer is at x=50, so its right edge is at 60. One pixel past it is
+        // background in the sharp frame, but the shutter's later subframes reach it.
+        let probe_x = 61;
+        assert_eq!(
+            sharp.pixel(probe_x, 50),
+            [0, 0, 0, 255],
+            "sharp frame: nothing there"
+        );
+        assert!(
+            blurred.pixel(probe_x, 50)[0] > 0,
+            "blurred: smeared into it"
+        );
     }
 
     #[test]
