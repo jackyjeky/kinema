@@ -10,8 +10,8 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2 as EVec2,
 };
 use kinema_core::{
-    tick_to_seconds, BezierPath, BezierVertex, EffectInstance, EffectKind, Frame, Id, LayerKind,
-    Mask, MaskMode, Project, Property, RenderOptions, TextAlign, Vec2,
+    tick_to_seconds, world_transform, BezierPath, BezierVertex, EffectInstance, EffectKind, Frame,
+    Id, LayerKind, Mask, MaskMode, Project, Property, RenderOptions, TextAlign, Vec2,
 };
 
 /// One render job for the worker thread. `gen` increases with every request so stale
@@ -61,6 +61,7 @@ enum Edit {
     PathVertex(usize, BezierVertex),
     PathAddVertex,
     PathDeleteVertex(usize),
+    PathClosed(BezierPath),
     MaskAdd,
     MaskDelete(usize),
     MaskModeSet(usize, MaskMode),
@@ -160,6 +161,14 @@ enum Dialog {
     AddImage,
 }
 
+/// What a drag in the Viewer does.
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Select,
+    /// Adds path vertices; dragging from a new vertex bends its tangent.
+    Pen,
+}
+
 pub struct KinemaApp {
     project: Project,
     time: f64,
@@ -173,6 +182,9 @@ pub struct KinemaApp {
     texture_dirty: bool,
     frame_dirty: bool,
     zoom: f32,
+    tool: Tool,
+    /// The vertex the pen is currently dragging a tangent for.
+    pen_vertex: Option<usize>,
     /// Preview resolution fed to the renderer (1.0 = full, 0.5 = half, 0.25 = quarter).
     preview_scale: f32,
     render_tx: Option<Sender<RenderRequest>>,
@@ -223,6 +235,8 @@ impl KinemaApp {
             texture_dirty: false,
             frame_dirty: true,
             zoom: 1.0,
+            tool: Tool::Select,
+            pen_vertex: None,
             preview_scale: 1.0,
             render_tx,
             render_rx,
@@ -625,6 +639,13 @@ impl KinemaApp {
                 self.frame_step(1);
             }
             ui.separator();
+            for (label, tool) in [("Select", Tool::Select), ("Pen", Tool::Pen)] {
+                if ui.selectable_label(self.tool == tool, label).clicked() {
+                    self.tool = tool;
+                    self.pen_vertex = None;
+                }
+            }
+            ui.separator();
             // Active composition switcher (precomps are edited like any comp).
             let active = self.project.comp().name.clone();
             egui::ComboBox::from_id_salt("comp-switcher")
@@ -784,6 +805,7 @@ impl KinemaApp {
                 ));
             }
             LayerKind::Path { path } => {
+                let current_path = path.at(t);
                 ui.horizontal(|ui| {
                     ui.add_sized([70.0, 18.0], egui::Label::new("Path"));
                     if key_button(ui, path.animated()) {
@@ -791,6 +813,12 @@ impl KinemaApp {
                     }
                     if ui.small_button("+ vertex").clicked() {
                         edits.push(Edit::PathAddVertex);
+                    }
+                    let mut closed = current_path.closed;
+                    if ui.checkbox(&mut closed, "closed").changed() {
+                        let mut next = current_path.clone();
+                        next.closed = closed;
+                        edits.push(Edit::PathClosed(next));
                     }
                 });
                 let current = path.at(t);
@@ -1327,6 +1355,11 @@ impl KinemaApp {
                         path.write(time, next);
                     }
                 }
+                Edit::PathClosed(p) => {
+                    if let LayerKind::Path { path } = &mut layer.kind {
+                        path.write(time, p);
+                    }
+                }
                 Edit::PathDeleteVertex(i) => {
                     if let LayerKind::Path { path } = &mut layer.kind {
                         let mut next = path.at(time);
@@ -1598,6 +1631,77 @@ impl KinemaApp {
         }
     }
 
+    /// Pen: add a vertex to the selected path layer (creating one if needed) at a comp point.
+    fn pen_add(&mut self, comp_point: Vec2) {
+        self.begin_edit();
+        let time = self.time;
+        let selected_is_path = self
+            .selected
+            .and_then(|id| self.project.comp().layer(id))
+            .is_some_and(|l| matches!(l.kind, LayerKind::Path { .. }));
+        if !selected_is_path {
+            let n = self.project.comp().layers.len() + 1;
+            let id = self.project.add_layer(
+                LayerKind::Path {
+                    path: Property::new(BezierPath {
+                        vertices: Vec::new(),
+                        closed: false,
+                    }),
+                },
+                format!("Path {n}"),
+            );
+            self.selected = Some(id);
+        }
+        let Some(id) = self.selected else { return };
+        let local = self
+            .project
+            .comp()
+            .layer(id)
+            .and_then(|l| world_transform(self.project.comp(), l, time).invert())
+            .map(|inv| inv.apply(comp_point));
+        let Some(local) = local else { return };
+        let mut new_index = None;
+        if let Some(layer) = self.project.comp_mut().layer_mut(id) {
+            if let LayerKind::Path { path } = &mut layer.kind {
+                let mut p = path.at(time);
+                p.vertices.push(BezierVertex::new(local));
+                new_index = Some(p.vertices.len() - 1);
+                path.write(time, p);
+            }
+        }
+        self.pen_vertex = new_index;
+        self.frame_dirty = true;
+    }
+
+    /// Pen: while dragging from a just-added vertex, mirror its tangents around it.
+    fn pen_bend(&mut self, comp_point: Vec2) {
+        let (Some(id), Some(i)) = (self.selected, self.pen_vertex) else {
+            return;
+        };
+        let time = self.time;
+        let Some(inv) = self
+            .project
+            .comp()
+            .layer(id)
+            .and_then(|l| world_transform(self.project.comp(), l, time).invert())
+        else {
+            return;
+        };
+        let local = inv.apply(comp_point);
+        if let Some(layer) = self.project.comp_mut().layer_mut(id) {
+            if let LayerKind::Path { path } = &mut layer.kind {
+                let mut p = path.at(time);
+                if let Some(v) = p.vertices.get_mut(i) {
+                    let tangent = Vec2::new(local.x - v.pos.x, local.y - v.pos.y);
+                    v.out_tangent = tangent;
+                    v.in_tangent = Vec2::new(-tangent.x, -tangent.y);
+                    path.write(time, p);
+                }
+            }
+        }
+        self.frame_dirty = true;
+    }
+
     fn viewer(&mut self, ui: &mut egui::Ui) {
         let (cw, ch) = (
             self.project.comp().width as f32,
@@ -1632,42 +1736,87 @@ impl KinemaApp {
                 self.zoom = (self.zoom * (1.0 + scroll * 0.002)).clamp(0.05, 16.0);
             }
         }
-        if response.clicked() {
-            if let Some(p) = response.interact_pointer_pos() {
-                let comp_point = Vec2::new(
-                    (p.x - image_rect.min.x) / scale,
-                    (p.y - image_rect.min.y) / scale,
-                );
-                self.selected = self.project.layer_at(self.time, comp_point);
+        let comp_point = |p: Pos2| {
+            Vec2::new(
+                (p.x - image_rect.min.x) / scale,
+                (p.y - image_rect.min.y) / scale,
+            )
+        };
+        match self.tool {
+            Tool::Select => {
+                if response.clicked() {
+                    if let Some(p) = response.interact_pointer_pos() {
+                        self.selected = self.project.layer_at(self.time, comp_point(p));
+                    }
+                }
+                // Direct manipulation: dragging a layer in the viewer moves its Position
+                // (writing a keyframe when Position is animated, one undo step per drag burst).
+                if response.drag_started() {
+                    if let Some(p) = response.interact_pointer_pos() {
+                        if let Some(hit) = self.project.layer_at(self.time, comp_point(p)) {
+                            self.selected = Some(hit);
+                        }
+                    }
+                }
+                if response.dragged() {
+                    let delta = response.drag_delta();
+                    if delta.length_sq() > 0.0 {
+                        if let Some(id) = self.selected {
+                            self.begin_edit();
+                            let time = self.time;
+                            if let Some(layer) = self.project.comp_mut().layer_mut(id) {
+                                let pos = layer.transform.position.at(time);
+                                layer.transform.position.write(
+                                    time,
+                                    Vec2::new(pos.x + delta.x / scale, pos.y + delta.y / scale),
+                                );
+                            }
+                            self.frame_dirty = true;
+                        }
+                    }
+                }
             }
-        }
-        // Direct manipulation: dragging a layer in the viewer moves its Position
-        // (writing a keyframe when Position is animated, one undo step per drag burst).
-        if response.drag_started() {
-            if let Some(p) = response.interact_pointer_pos() {
-                let comp_point = Vec2::new(
-                    (p.x - image_rect.min.x) / scale,
-                    (p.y - image_rect.min.y) / scale,
-                );
-                if let Some(hit) = self.project.layer_at(self.time, comp_point) {
-                    self.selected = Some(hit);
+            Tool::Pen => {
+                if response.clicked() || response.drag_started() {
+                    if let Some(p) = response.interact_pointer_pos() {
+                        self.pen_add(comp_point(p));
+                    }
+                }
+                if response.dragged() {
+                    if let Some(p) = response.interact_pointer_pos() {
+                        self.pen_bend(comp_point(p));
+                    }
+                }
+                if response.drag_stopped() {
+                    self.pen_vertex = None;
                 }
             }
         }
-        if response.dragged() {
-            let delta = response.drag_delta();
-            if delta.length_sq() > 0.0 {
-                if let Some(id) = self.selected {
-                    self.begin_edit();
-                    let time = self.time;
-                    if let Some(layer) = self.project.comp_mut().layer_mut(id) {
-                        let pos = layer.transform.position.at(time);
-                        layer.transform.position.write(
-                            time,
-                            Vec2::new(pos.x + delta.x / scale, pos.y + delta.y / scale),
+        // Vertex and tangent overlay for the selected path layer.
+        if let Some(id) = self.selected {
+            if let Some(layer) = self.project.comp().layer(id) {
+                if let LayerKind::Path { path } = &layer.kind {
+                    let p = path.at(self.time);
+                    let world = world_transform(self.project.comp(), layer, self.time);
+                    let to_screen = |v: Vec2| {
+                        let c = world.apply(v);
+                        Pos2::new(
+                            image_rect.min.x + c.x * scale,
+                            image_rect.min.y + c.y * scale,
+                        )
+                    };
+                    for v in &p.vertices {
+                        let s = to_screen(v.pos);
+                        painter.line_segment(
+                            [s, to_screen(v.out_handle())],
+                            Stroke::new(1.0_f32, Color32::from_gray(160)),
                         );
+                        painter.line_segment(
+                            [s, to_screen(v.in_handle())],
+                            Stroke::new(1.0_f32, Color32::from_gray(110)),
+                        );
+                        painter.circle_filled(s, 3.5, Color32::from_rgb(120, 220, 255));
                     }
-                    self.frame_dirty = true;
                 }
             }
         }

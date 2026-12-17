@@ -50,6 +50,8 @@ Delete removes the selected layer, Esc pauses.
   cycle-safe). Drawing and picking share one world matrix.
 - Precompositions: nest a comp as a layer (New Precomp, source comp switchable), edit it by
   switching the active comp in the toolbar; self/mutual references are depth-limited at render.
+- Pen tool in the Viewer: click adds path vertices (creating a Path layer if none is
+  selected), dragging from a vertex bends mirrored tangents; vertices and handles are drawn.
 - Undo / redo (a whole drag or a burst of typing is one step), project save / open as JSON.
 - Export the current frame as PNG, or the whole composition as a PNG sequence
   (`frame_0000.png` …), always at full resolution.
@@ -61,7 +63,8 @@ are refused with an explanation instead of being misread.
 
 ## Roadmap
 
-1. **Editing depth**: pen tool in the Viewer. (Parenting and precompositions work.)
+1. **Editing depth**: shape groups, mask drawing with the pen. (Pen tool, parenting and
+   precompositions work.)
 2. **Keyframes**: easing handle editing in the UI and a graph editor, keyframe clipboard.
    (Dragging keys on the timeline already works.)
 3. **Effects**: more of the registry (transform, tint, directional blur), effect reordering
