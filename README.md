@@ -44,6 +44,8 @@ Delete removes the selected layer, Esc pauses.
   on a worker thread (newest request wins) and can be dropped to 1/2 or 1/4 preview resolution
   from the toolbar when scrubbing or playing.
 - Click a layer in the Viewer to select it.
+- Timeline editing: drag a key dot on a property row to retime it, drag a layer bar's ends
+  to trim its in/out points (clicking the bar seeks), and move layers up/down in stacking order.
 - Undo / redo (a whole drag or a burst of typing is one step), project save / open as JSON.
 - Export the current frame as PNG, or the whole composition as a PNG sequence
   (`frame_0000.png` …), always at full resolution.
@@ -55,9 +57,9 @@ are refused with an explanation instead of being misread.
 
 ## Roadmap
 
-1. **Editing depth**: pen tool in the Viewer, parenting, precompositions, timeline trimming /
-   keyframe dragging. (Masks, image and text layers already work.)
+1. **Editing depth**: pen tool in the Viewer, parenting, precompositions.
 2. **Keyframes**: easing handle editing in the UI and a graph editor, keyframe clipboard.
+   (Dragging keys on the timeline already works.)
 3. **Effects**: more of the registry (transform, tint, directional blur), effect reordering
    in the UI, and presets. (Blur, brightness, contrast, saturation, glow and drop shadow
    already work.)

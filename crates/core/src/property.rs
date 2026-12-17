@@ -148,6 +148,26 @@ impl<T: Animatable> Property<T> {
         }
     }
 
+    /// Moves the key at `from` to `to` (keeping its value, interpolation and handles).
+    /// A key already at `to` is replaced by the moved one. False if there was no key at `from`.
+    pub fn move_key(&mut self, from_seconds: f64, to_seconds: f64) -> bool {
+        let from = seconds_to_tick(from_seconds);
+        let to = seconds_to_tick(to_seconds);
+        let Ok(i) = self.keys.binary_search_by_key(&from, |k| k.time) else {
+            return false;
+        };
+        if from == to {
+            return true;
+        }
+        let mut k = self.keys.remove(i);
+        k.time = to;
+        match self.keys.binary_search_by_key(&to, |k| k.time) {
+            Ok(j) => self.keys[j] = k,
+            Err(j) => self.keys.insert(j, k),
+        }
+        true
+    }
+
     /// Removes the key at `time`, if any.
     pub fn remove_key(&mut self, time_seconds: f64) -> bool {
         let time = seconds_to_tick(time_seconds);

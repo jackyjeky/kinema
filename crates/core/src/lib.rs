@@ -573,6 +573,46 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_key_keeps_its_value_and_replaces_the_target() {
+        let mut p = Property::new(0.0f32);
+        p.key(1.0, 10.0);
+        p.key(2.0, 20.0);
+        assert!(p.move_key(1.0, 1.5));
+        assert!(p.key_at(1.0).is_none());
+        assert_eq!(p.at(1.5), 10.0, "the value travelled with the key");
+        assert!(!p.move_key(9.0, 3.0), "nothing at 9");
+        assert!(p.move_key(2.0, 1.5), "moving onto an existing key");
+        assert_eq!(p.keys.len(), 1);
+        assert_eq!(p.at(1.5), 20.0, "the moved key wins");
+    }
+
+    #[test]
+    fn layers_move_up_and_down_in_drawing_order() {
+        let mut c = rect_comp();
+        let id = c.layers[0].id;
+        c.layers.push(Layer {
+            id: 5,
+            name: "Second".into(),
+            kind: LayerKind::Rect {
+                size: Property::new(Vec2::new(4.0, 4.0)),
+            },
+            color: Property::new([0.0, 1.0, 0.0, 1.0]),
+            transform: Transform::at(Vec2::new(50.0, 50.0)),
+            in_point: 0.0,
+            out_point: 5.0,
+            enabled: true,
+            masks: Vec::new(),
+            effects: Vec::new(),
+        });
+        assert!(c.move_layer(id, 1), "the first layer goes up");
+        assert_eq!(c.layers[1].id, id);
+        assert!(!c.move_layer(id, 1), "already on top");
+        assert!(c.move_layer(id, -1));
+        assert_eq!(c.layers[0].id, id);
+        assert!(!c.move_layer(999, 1), "unknown id");
+    }
+
+    #[test]
     fn a_project_round_trips_through_json() {
         let p = Project::new();
         let back = Project::from_json(&p.to_json()).unwrap();

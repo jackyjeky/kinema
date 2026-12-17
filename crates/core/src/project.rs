@@ -255,6 +255,21 @@ impl Comp {
     pub fn layer_at(&self, time: f64, point: Vec2) -> Option<Id> {
         crate::render::hit_test(self, time, point)
     }
+
+    /// Moves a layer by `delta` in the drawing order (+1 = up/on top, -1 = down), clamped.
+    /// Returns whether anything moved.
+    pub fn move_layer(&mut self, id: Id, delta: i32) -> bool {
+        let Some(i) = self.layers.iter().position(|l| l.id == id) else {
+            return false;
+        };
+        let j = (i as i64 + delta as i64).clamp(0, self.layers.len() as i64 - 1) as usize;
+        if i == j {
+            return false;
+        }
+        let layer = self.layers.remove(i);
+        self.layers.insert(j, layer);
+        true
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

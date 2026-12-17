@@ -28,6 +28,8 @@ enum RowAction {
     Select(Id),
     Toggle(Id),
     Delete(Id),
+    /// Move the layer by delta in the drawing order (+1 = up/on top).
+    Move(Id, i32),
 }
 
 /// A transform property the properties panel can edit.
@@ -78,8 +80,73 @@ enum Edit {
     Toggle(Prop),
 }
 
-/// One timeline row: layer id, name, all its key times (seconds), and per-property key times.
-type TimelineRow = (Id, String, Vec<f64>, Vec<(&'static str, Vec<f64>)>);
+/// A property a timeline row can move keys on.
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Anchor,
+    Position,
+    Scale,
+    Rotation,
+    Opacity,
+    Color,
+    Size,
+    Path,
+    FontSize,
+    TextBox,
+}
+
+/// One timeline row: layer id, name, its in/out points, and per-property key times (seconds).
+struct TimelineRow {
+    id: Id,
+    name: String,
+    in_point: f64,
+    out_point: f64,
+    props: Vec<(&'static str, Target, Vec<f64>)>,
+    all_keys: Vec<f64>,
+}
+
+/// What a property strip asks for.
+enum StripResult {
+    Seek(f64),
+    DragKey { from: f64, to: f64 },
+}
+
+/// What a layer bar asks for.
+enum BarAction {
+    Seek(f64),
+    TrimIn(f64),
+    TrimOut(f64),
+}
+
+/// Moves a key on the property `target` points at.
+fn move_target_key(layer: &mut kinema_core::Layer, target: Target, from: f64, to: f64) {
+    let _ = match target {
+        Target::Anchor => layer.transform.anchor.move_key(from, to),
+        Target::Position => layer.transform.position.move_key(from, to),
+        Target::Scale => layer.transform.scale.move_key(from, to),
+        Target::Rotation => layer.transform.rotation.move_key(from, to),
+        Target::Opacity => layer.transform.opacity.move_key(from, to),
+        Target::Color => layer.color.move_key(from, to),
+        Target::Size => match &mut layer.kind {
+            LayerKind::Rect { size }
+            | LayerKind::Ellipse { size }
+            | LayerKind::Image { size, .. } => size.move_key(from, to),
+            _ => false,
+        },
+        Target::Path => match &mut layer.kind {
+            LayerKind::Path { path } => path.move_key(from, to),
+            _ => false,
+        },
+        Target::FontSize => match &mut layer.kind {
+            LayerKind::Text { font_size, .. } => font_size.move_key(from, to),
+            _ => false,
+        },
+        Target::TextBox => match &mut layer.kind {
+            LayerKind::Text { box_size, .. } => box_size.move_key(from, to),
+            _ => false,
+        },
+    };
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Dialog {
@@ -110,6 +177,8 @@ pub struct KinemaApp {
     render_rx: Option<Receiver<(u64, Frame)>>,
     render_gen: u64,
     render_pending: bool,
+    /// The key being dragged in the timeline: its property and original time.
+    key_drag: Option<(Target, f64)>,
     status: String,
     path: String,
     dialog: Dialog,
@@ -154,6 +223,7 @@ impl KinemaApp {
             render_rx,
             render_gen: 0,
             render_pending: false,
+            key_drag: None,
             status: "Space plays, Ctrl+Z undoes. Drag a value, click K to key it.".into(),
             path: "kinema-project.json".into(),
             dialog: Dialog::None,
@@ -607,6 +677,12 @@ impl KinemaApp {
                         {
                             action = Some(RowAction::Select(id));
                         }
+                        if ui.small_button("^").on_hover_text("Move up").clicked() {
+                            action = Some(RowAction::Move(id, 1));
+                        }
+                        if ui.small_button("v").on_hover_text("Move down").clicked() {
+                            action = Some(RowAction::Move(id, -1));
+                        }
                         if ui
                             .small_button("x")
                             .on_hover_text("Delete the layer")
@@ -629,6 +705,11 @@ impl KinemaApp {
             Some(RowAction::Delete(id)) => {
                 self.selected = Some(id);
                 self.delete_selected();
+            }
+            Some(RowAction::Move(id, delta)) => {
+                self.begin_edit();
+                self.project.comp_mut().move_layer(id, delta);
+                self.frame_dirty = true;
             }
             None => {}
         }
@@ -1209,10 +1290,7 @@ impl KinemaApp {
         ui.horizontal(|ui| {
             ui.heading("Timeline");
             ui.monospace(timecode(self.time, fps));
-            if ui.small_button("Fit time").clicked() {
-                // The timeline always shows the whole comp; this is a reminder of its span.
-                self.status = format!("The whole composition: {duration:.2} s");
-            }
+            ui.small("drag a key dot to retime it · drag a layer bar's ends to trim");
         });
         let rows: Vec<TimelineRow> = self
             .project
@@ -1222,10 +1300,10 @@ impl KinemaApp {
             .rev()
             .map(|l| {
                 let tr = &l.transform;
-                let mut all = Vec::new();
-                let mut props: Vec<(&'static str, Vec<f64>)> = vec![
+                let mut props: Vec<(&'static str, Target, Vec<f64>)> = vec![
                     (
                         "Anchor",
+                        Target::Anchor,
                         tr.anchor
                             .keys
                             .iter()
@@ -1234,6 +1312,7 @@ impl KinemaApp {
                     ),
                     (
                         "Position",
+                        Target::Position,
                         tr.position
                             .keys
                             .iter()
@@ -1242,6 +1321,7 @@ impl KinemaApp {
                     ),
                     (
                         "Scale",
+                        Target::Scale,
                         tr.scale
                             .keys
                             .iter()
@@ -1250,6 +1330,7 @@ impl KinemaApp {
                     ),
                     (
                         "Rotation",
+                        Target::Rotation,
                         tr.rotation
                             .keys
                             .iter()
@@ -1258,30 +1339,34 @@ impl KinemaApp {
                     ),
                     (
                         "Opacity",
+                        Target::Opacity,
                         tr.opacity
                             .keys
                             .iter()
                             .map(|k| tick_to_seconds(k.time))
                             .collect(),
                     ),
+                    (
+                        "Color",
+                        Target::Color,
+                        l.color
+                            .keys
+                            .iter()
+                            .map(|k| tick_to_seconds(k.time))
+                            .collect(),
+                    ),
                 ];
-                props.push((
-                    "Color",
-                    l.color
-                        .keys
-                        .iter()
-                        .map(|k| tick_to_seconds(k.time))
-                        .collect(),
-                ));
                 match &l.kind {
                     LayerKind::Rect { size }
                     | LayerKind::Ellipse { size }
                     | LayerKind::Image { size, .. } => props.push((
                         "Size",
+                        Target::Size,
                         size.keys.iter().map(|k| tick_to_seconds(k.time)).collect(),
                     )),
                     LayerKind::Path { path } => props.push((
                         "Path",
+                        Target::Path,
                         path.keys.iter().map(|k| tick_to_seconds(k.time)).collect(),
                     )),
                     LayerKind::Text {
@@ -1291,6 +1376,7 @@ impl KinemaApp {
                     } => {
                         props.push((
                             "FontSize",
+                            Target::FontSize,
                             font_size
                                 .keys
                                 .iter()
@@ -1299,6 +1385,7 @@ impl KinemaApp {
                         ));
                         props.push((
                             "TextBox",
+                            Target::TextBox,
                             box_size
                                 .keys
                                 .iter()
@@ -1308,41 +1395,76 @@ impl KinemaApp {
                     }
                     LayerKind::Solid => {}
                 }
-                for (_, keys) in &props {
-                    all.extend(keys.iter().copied());
+                let mut all_keys: Vec<f64> = props
+                    .iter()
+                    .flat_map(|(_, _, k)| k.iter().copied())
+                    .collect();
+                all_keys.sort_by(f64::total_cmp);
+                all_keys.dedup();
+                TimelineRow {
+                    id: l.id,
+                    name: l.name.clone(),
+                    in_point: l.in_point,
+                    out_point: l.out_point,
+                    props,
+                    all_keys,
                 }
-                all.sort_by(f64::total_cmp);
-                all.dedup();
-                (l.id, l.name.clone(), all, props)
             })
             .collect();
         let mut seek = None;
         let mut select = None;
+        let mut bar_action: Option<(Id, BarAction)> = None;
+        let mut key_move: Option<(Id, Target, f64, f64)> = None;
         egui::ScrollArea::vertical()
             .id_salt("timeline")
             .show(ui, |ui| {
-                if let Some(t) = strip(ui, self.time, duration, &[], 20.0) {
+                if let Some(t) = ruler(ui, self.time, duration, 20.0) {
                     seek = Some(t);
                 }
-                for (id, name, keys, props) in rows {
+                for row in rows {
                     ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(self.selected == Some(id), name)
-                            .clicked()
-                        {
-                            select = Some(id);
-                        }
-                        if let Some(t) = strip(ui, self.time, duration, &keys, 20.0) {
-                            seek = Some(t);
+                        ui.add_sized(
+                            [110.0, 20.0],
+                            egui::SelectableLabel::new(self.selected == Some(row.id), &row.name),
+                        )
+                        .clicked()
+                        .then(|| select = Some(row.id));
+                        if let Some(a) = layer_bar(
+                            ui,
+                            self.time,
+                            duration,
+                            row.id,
+                            row.in_point,
+                            row.out_point,
+                            &row.all_keys,
+                            20.0,
+                        ) {
+                            bar_action = Some((row.id, a));
                         }
                     });
-                    if self.selected == Some(id) {
-                        for (label, keys) in props {
+                    if self.selected == Some(row.id) {
+                        for (label, target, keys) in row.props {
                             ui.horizontal(|ui| {
                                 ui.add_space(24.0);
-                                ui.small(label);
-                                if let Some(t) = strip(ui, self.time, duration, &keys, 16.0) {
-                                    seek = Some(t);
+                                ui.add_sized(
+                                    [90.0, 16.0],
+                                    egui::Label::new(egui::RichText::new(label).small()),
+                                );
+                                if let Some(res) = key_strip(
+                                    ui,
+                                    self.time,
+                                    duration,
+                                    &keys,
+                                    16.0,
+                                    &mut self.key_drag,
+                                    target,
+                                ) {
+                                    match res {
+                                        StripResult::Seek(t) => seek = Some(t),
+                                        StripResult::DragKey { from, to } => {
+                                            key_move = Some((row.id, target, from, to))
+                                        }
+                                    }
                                 }
                             });
                         }
@@ -1354,6 +1476,36 @@ impl KinemaApp {
         }
         if let Some(t) = seek {
             self.seek(t);
+        }
+        match bar_action {
+            Some((id, BarAction::Seek(t))) => {
+                self.selected = Some(id);
+                self.seek(t);
+            }
+            Some((id, BarAction::TrimIn(t))) => {
+                self.begin_edit();
+                let duration = self.project.comp().duration;
+                if let Some(l) = self.project.comp_mut().layer_mut(id) {
+                    l.in_point = t.clamp(0.0, l.out_point.min(duration));
+                }
+                self.frame_dirty = true;
+            }
+            Some((id, BarAction::TrimOut(t))) => {
+                self.begin_edit();
+                let duration = self.project.comp().duration;
+                if let Some(l) = self.project.comp_mut().layer_mut(id) {
+                    l.out_point = t.clamp(l.in_point, duration.max(l.in_point));
+                }
+                self.frame_dirty = true;
+            }
+            None => {}
+        }
+        if let Some((id, target, from, to)) = key_move {
+            self.begin_edit();
+            if let Some(l) = self.project.comp_mut().layer_mut(id) {
+                move_target_key(l, target, from, to);
+            }
+            self.frame_dirty = true;
         }
     }
 
@@ -1594,19 +1746,8 @@ fn key_button(ui: &mut egui::Ui, animated: bool) -> bool {
         .clicked()
 }
 
-/// A time strip: a ruler of the whole composition, the keys as dots, the playhead, and a click
-/// or drag anywhere setting the time (a click on a dot lands on that key exactly).
-fn strip(
-    ui: &mut egui::Ui,
-    playhead: f64,
-    duration: f64,
-    keys: &[f64],
-    height: f32,
-) -> Option<f64> {
-    let width = ui.available_width().max(60.0);
-    let (rect, response) =
-        ui.allocate_exact_size(EVec2::new(width, height), Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
+/// Shared background: ruler ticks and the playhead over a strip rect.
+fn draw_ruler(painter: &egui::Painter, rect: Rect, playhead: f64, duration: f64) {
     painter.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(28, 28, 32));
     let x = |t: f64| rect.min.x + (t / duration.max(1e-6)) as f32 * rect.width();
     let step = nice_step(duration);
@@ -1619,6 +1760,53 @@ fn strip(
         );
         s += step;
     }
+    let px = x(playhead);
+    painter.line_segment(
+        [Pos2::new(px, rect.min.y), Pos2::new(px, rect.max.y)],
+        Stroke::new(1.5_f32, Color32::from_rgb(235, 80, 80)),
+    );
+}
+
+fn time_at(rect: Rect, p: Pos2, duration: f64) -> f64 {
+    (((p.x - rect.min.x) / rect.width()) as f64 * duration).clamp(0.0, duration)
+}
+
+/// The ruler row: a click or drag anywhere sets the time.
+fn ruler(ui: &mut egui::Ui, playhead: f64, duration: f64, height: f32) -> Option<f64> {
+    let width = ui.available_width().max(60.0);
+    let (rect, response) =
+        ui.allocate_exact_size(EVec2::new(width, height), Sense::click_and_drag());
+    draw_ruler(&ui.painter_at(rect), rect, playhead, duration);
+    if !(response.clicked() || response.dragged()) {
+        return None;
+    }
+    let p = response.interact_pointer_pos()?;
+    Some(time_at(rect, p, duration))
+}
+
+/// A layer's in/out bar. Dragging its ends trims the layer; clicking the bar seeks.
+#[allow(clippy::too_many_arguments)]
+fn layer_bar(
+    ui: &mut egui::Ui,
+    playhead: f64,
+    duration: f64,
+    id: Id,
+    in_point: f64,
+    out_point: f64,
+    keys: &[f64],
+    height: f32,
+) -> Option<BarAction> {
+    let width = ui.available_width().max(60.0);
+    let (rect, response) =
+        ui.allocate_exact_size(EVec2::new(width, height), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    draw_ruler(&painter, rect, playhead, duration);
+    let x = |t: f64| rect.min.x + (t / duration.max(1e-6)) as f32 * rect.width();
+    let bar = Rect::from_x_y_ranges(
+        x(in_point)..=x(out_point),
+        rect.min.y + 3.0..=rect.max.y - 3.0,
+    );
+    painter.rect_filled(bar, Rounding::same(2.0), Color32::from_rgb(70, 110, 170));
     for k in keys {
         painter.circle_filled(
             Pos2::new(x(*k), rect.center().y),
@@ -1626,23 +1814,95 @@ fn strip(
             Color32::from_rgb(240, 200, 90),
         );
     }
-    let px = x(playhead);
-    painter.line_segment(
-        [Pos2::new(px, rect.min.y), Pos2::new(px, rect.max.y)],
-        Stroke::new(1.5_f32, Color32::from_rgb(235, 80, 80)),
+    let grab = 6.0;
+    let in_rect = Rect::from_min_max(
+        Pos2::new(bar.min.x - grab, bar.min.y),
+        Pos2::new(bar.min.x + grab, bar.max.y),
     );
-    if !(response.clicked() || response.dragged()) {
-        return None;
+    let out_rect = Rect::from_min_max(
+        Pos2::new(bar.max.x - grab, bar.min.y),
+        Pos2::new(bar.max.x + grab, bar.max.y),
+    );
+    let in_resp = ui.interact(in_rect, ui.id().with(("trim-in", id)), Sense::drag());
+    let out_resp = ui.interact(out_rect, ui.id().with(("trim-out", id)), Sense::drag());
+    let pointer_time =
+        |r: &egui::Response| r.interact_pointer_pos().map(|p| time_at(rect, p, duration));
+    if in_resp.dragged() || in_resp.drag_stopped() {
+        if let Some(t) = pointer_time(&in_resp) {
+            return Some(BarAction::TrimIn(t));
+        }
     }
-    let p = response.interact_pointer_pos()?;
-    let t = ((p.x - rect.min.x) / rect.width()) as f64 * duration;
-    // Snapping to a nearby dot makes a key easy to land on.
-    let snap = keys
-        .iter()
-        .copied()
-        .filter(|k| (x(*k) - p.x).abs() <= 5.0)
-        .min_by(|a, b| (x(*a) - p.x).abs().total_cmp(&(x(*b) - p.x).abs()));
-    Some(snap.unwrap_or(t).clamp(0.0, duration))
+    if out_resp.dragged() || out_resp.drag_stopped() {
+        if let Some(t) = pointer_time(&out_resp) {
+            return Some(BarAction::TrimOut(t));
+        }
+    }
+    let hover_handle = in_resp.hovered() || out_resp.hovered();
+    if !hover_handle && (response.clicked() || response.dragged()) {
+        let p = response.interact_pointer_pos()?;
+        return Some(BarAction::Seek(time_at(rect, p, duration)));
+    }
+    None
+}
+
+/// A property's key strip. Dragging a key dot retimes it (`drag` remembers which key is
+/// being dragged across frames); clicking elsewhere seeks, snapping onto nearby dots.
+fn key_strip(
+    ui: &mut egui::Ui,
+    playhead: f64,
+    duration: f64,
+    keys: &[f64],
+    height: f32,
+    drag: &mut Option<(Target, f64)>,
+    target: Target,
+) -> Option<StripResult> {
+    let width = ui.available_width().max(60.0);
+    let (rect, response) =
+        ui.allocate_exact_size(EVec2::new(width, height), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    draw_ruler(&painter, rect, playhead, duration);
+    let x = |t: f64| rect.min.x + (t / duration.max(1e-6)) as f32 * rect.width();
+    for k in keys {
+        painter.circle_filled(
+            Pos2::new(x(*k), rect.center().y),
+            3.5,
+            Color32::from_rgb(240, 200, 90),
+        );
+    }
+    let p = response.interact_pointer_pos();
+    let nearest_key = |px: f32| {
+        keys.iter()
+            .copied()
+            .filter(|k| (x(*k) - px).abs() <= 6.0)
+            .min_by(|a, b| (x(*a) - px).abs().total_cmp(&(x(*b) - px).abs()))
+    };
+    if response.drag_started() {
+        if let Some(p) = p {
+            if let Some(k) = nearest_key(p.x) {
+                *drag = Some((target, k));
+            }
+        }
+    }
+    if response.dragged() || response.drag_stopped() {
+        if let (Some((tg, from)), Some(p)) = (*drag, p) {
+            if tg == target {
+                let to = time_at(rect, p, duration);
+                *drag = if response.drag_stopped() {
+                    None
+                } else {
+                    Some((target, to))
+                };
+                return Some(StripResult::DragKey { from, to });
+            }
+        }
+    }
+    if response.clicked() {
+        if let Some(p) = p {
+            let t = time_at(rect, p, duration);
+            return Some(StripResult::Seek(nearest_key(p.x).unwrap_or(t)));
+        }
+    }
+    None
 }
 
 fn nice_step(duration: f64) -> f64 {
