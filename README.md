@@ -53,8 +53,9 @@ Delete removes the selected layer, Esc pauses.
 - Pen tool in the Viewer: click adds path vertices (creating a Path layer if none is
   selected), dragging from a vertex bends mirrored tangents; vertices and handles are drawn.
 - Undo / redo (a whole drag or a burst of typing is one step), project save / open as JSON.
-- Export the current frame as PNG, or the whole composition as a PNG sequence
-  (`frame_0000.png` …), always at full resolution.
+- Export the current frame as PNG, the whole composition as a PNG sequence
+  (`frame_0000.png` …), or an H.264 MP4 video through ffmpeg (desktop; Android will use
+  MediaCodec), always at full resolution.
 
 Project files carry a `schema_version` (currently 2; key times are integer ticks at
 60_000 ticks/second). Files without a version (the early prototypes, key times as float
@@ -70,7 +71,8 @@ are refused with an explanation instead of being misread.
 3. **Effects**: more of the registry (transform, tint, directional blur), effect reordering
    in the UI, and presets. (Blur, brightness, contrast, saturation, glow and drop shadow
    already work.)
-4. **Export**: video (MP4/WebM) through the platform encoder; PNG export already works.
+4. **Export**: WebM and alpha-channel output, plus the render queue. (PNG, PNG sequence
+   and MP4 through ffmpeg already work.)
 5. **Android**: an `android_main` entry point with `android-activity`, touch gestures (pinch
    zoom, two-finger pan), and a build recipe with `cargo-ndk`.
 6. **Business**: the core editor stays free and open source; a paid tier is for the things

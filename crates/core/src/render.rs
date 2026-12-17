@@ -14,12 +14,8 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Encode as PNG bytes. Pixmap data is premultiplied, so colours are un-multiplied
-    /// first (transparent pixels become rgb=0 with alpha 0 — the usual PNG convention).
-    pub fn encode_png(&self) -> Result<Vec<u8>, String> {
-        if self.width == 0 || self.height == 0 {
-            return Err("cannot encode an empty frame".to_string());
-        }
+    /// Straight (un-premultiplied) RGBA bytes, the format PNG and video encoders expect.
+    pub fn rgba_unmultiplied(&self) -> Vec<u8> {
         let mut rgba: Vec<u8> = Vec::with_capacity(self.pixels.len());
         for start in (0..self.pixels.len()).step_by(4) {
             let Some(px) = self.pixels.get(start..start + 4) else {
@@ -35,6 +31,15 @@ impl Frame {
                 rgba.push(px[3]);
             }
         }
+        rgba
+    }
+
+    /// Encode as PNG bytes (un-premultiplied, the usual PNG convention).
+    pub fn encode_png(&self) -> Result<Vec<u8>, String> {
+        if self.width == 0 || self.height == 0 {
+            return Err("cannot encode an empty frame".to_string());
+        }
+        let rgba = self.rgba_unmultiplied();
         let mut out: Vec<u8> = Vec::new();
         {
             let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
@@ -1174,6 +1179,73 @@ fn render_comps(comps: &[Comp], comp: &Comp, time: f64, opts: RenderOptions, dep
         height: rh,
         pixels,
     }
+}
+
+/// Encodes frames into an H.264 MP4 by piping raw RGBA into ffmpeg (which must be on
+/// PATH). Desktop only: an Android build would use MediaCodec instead. Returns the
+/// number of frames written. Frames whose size does not match are skipped.
+pub fn export_mp4(
+    path: &str,
+    width: u32,
+    height: u32,
+    fps: f64,
+    frames: impl Iterator<Item = Frame>,
+) -> Result<usize, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if width == 0 || height == 0 || !fps.is_finite() || fps <= 0.0 {
+        return Err("invalid video parameters".to_string());
+    }
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            "rgba",
+            "-video_size",
+            &format!("{width}x{height}"),
+            "-framerate",
+            &format!("{fps}"),
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "18",
+            path,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not start ffmpeg (is it installed?): {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("ffmpeg stdin unavailable")?;
+    let mut count = 0;
+    for frame in frames {
+        if frame.width != width || frame.height != height {
+            continue;
+        }
+        if stdin.write_all(&frame.rgba_unmultiplied()).is_err() {
+            break;
+        }
+        count += 1;
+    }
+    drop(stdin);
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "ffmpeg failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(count)
 }
 
 pub fn hit_test(comps: &[Comp], comp: &Comp, time: f64, point: Vec2) -> Option<crate::types::Id> {

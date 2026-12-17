@@ -158,6 +158,7 @@ enum Dialog {
     Open,
     ExportPng,
     ExportSeq,
+    ExportVideo,
     AddImage,
 }
 
@@ -358,6 +359,26 @@ impl KinemaApp {
         self.status = format!("Exported {total} PNG frames to {}", self.path);
     }
 
+    /// Export the composition as an H.264 MP4 through ffmpeg.
+    fn export_video(&mut self) {
+        let (w, h, fps, duration) = {
+            let c = self.project.comp();
+            (c.width.max(1), c.height.max(1), c.frame_rate, c.duration)
+        };
+        if !(fps.is_finite() && fps > 0.0) || !(duration.is_finite() && duration > 0.0) {
+            self.status = "Video export needs a positive frame rate and duration".into();
+            return;
+        }
+        let total = ((duration * fps).round() as usize).min(10_000);
+        let frames = (0..total).map(|i| {
+            kinema_core::render_project(&self.project, i as f64 / fps, RenderOptions { scale: 1.0 })
+        });
+        match kinema_core::export_mp4(&self.path, w, h, fps, frames) {
+            Ok(n) => self.status = format!("Exported {n} frames to {}", self.path),
+            Err(e) => self.status = format!("Video export failed: {e}"),
+        }
+    }
+
     fn open(&mut self) {
         let result = std::fs::read_to_string(&self.path)
             .map_err(|e| e.to_string())
@@ -531,6 +552,13 @@ impl KinemaApp {
                         self.path = "frame.png".to_string();
                     }
                     self.dialog = Dialog::ExportPng;
+                    ui.close_menu();
+                }
+                if ui.button("Export Video (MP4)...").clicked() {
+                    if !self.path.ends_with(".mp4") {
+                        self.path = "kinema.mp4".to_string();
+                    }
+                    self.dialog = Dialog::ExportVideo;
                     ui.close_menu();
                 }
                 if ui.button("Export PNG Sequence...").clicked() {
@@ -1858,6 +1886,7 @@ impl KinemaApp {
             Dialog::Open => "Open Project",
             Dialog::ExportPng => "Export PNG (this frame)",
             Dialog::ExportSeq => "Export PNG Sequence (folder)",
+            Dialog::ExportVideo => "Export Video (MP4, needs ffmpeg)",
             Dialog::AddImage => "Add Image (PNG/JPEG path)",
             Dialog::None => return,
         };
@@ -1889,6 +1918,7 @@ impl KinemaApp {
                     Dialog::Open => self.open(),
                     Dialog::ExportPng => self.export_png(),
                     Dialog::ExportSeq => self.export_sequence(),
+                    Dialog::ExportVideo => self.export_video(),
                     Dialog::AddImage => {
                         let asset = self.path.clone();
                         self.add_layer(LayerKind::Image {

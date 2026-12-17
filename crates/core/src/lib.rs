@@ -18,7 +18,9 @@ pub use project::{
 };
 pub use property::{Animatable, Interpolation, Key, Property};
 pub use render::default_font_path;
-pub use render::{render, render_project, world_transform, Affine, Frame, RenderOptions};
+pub use render::{
+    export_mp4, render, render_project, world_transform, Affine, Frame, RenderOptions,
+};
 pub use types::{seconds_to_tick, tick_to_seconds, Id, Tick, Vec2, TICKS_PER_SECOND};
 
 #[cfg(test)]
@@ -727,6 +729,26 @@ mod tests {
         };
         let f = p.render(0.0, RenderOptions::default());
         assert_eq!((f.width, f.height), (100, 100), "still renders a frame");
+    }
+
+    #[test]
+    fn frames_export_to_an_mp4_when_ffmpeg_is_available() {
+        let out = std::env::temp_dir().join(format!("kinema-test-{}.mp4", std::process::id()));
+        let out_str = out.to_string_lossy().into_owned();
+        let comp = rect_comp();
+        let frames = (0..10).map(|i| render(&comp, i as f64 / 10.0, RenderOptions::default()));
+        match export_mp4(&out_str, 100, 100, 10.0, frames) {
+            Ok(n) => {
+                assert_eq!(n, 10);
+                let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                assert!(size > 0, "the mp4 has bytes: {size}");
+            }
+            Err(e) => {
+                // No ffmpeg on this machine: the function must fail cleanly, not panic.
+                assert!(e.contains("ffmpeg"), "clean error: {e}");
+            }
+        }
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
