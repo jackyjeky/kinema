@@ -185,6 +185,13 @@ enum GizmoHandle {
     Rotate,
 }
 
+/// Which bezier handle of which key is being dragged in the graph editor.
+#[derive(Clone, Copy)]
+enum GraphDrag {
+    Out(f64),
+    In(f64),
+}
+
 /// A gizmo drag in progress: what it grabbed and the values at drag start.
 #[derive(Clone, Copy)]
 struct GizmoDrag {
@@ -235,6 +242,9 @@ pub struct KinemaApp {
     gizmo: Option<GizmoDrag>,
     comp_draft: Option<CompDraft>,
     storage: crate::DesktopStorage,
+    graph_open: bool,
+    graph_target: Option<Target>,
+    graph_drag: Option<GraphDrag>,
     status: String,
     path: String,
     dialog: Dialog,
@@ -289,6 +299,9 @@ impl KinemaApp {
             gizmo: None,
             comp_draft: None,
             storage: crate::DesktopStorage,
+            graph_open: false,
+            graph_target: None,
+            graph_drag: None,
             status: "Space plays, Ctrl+Z undoes. Drag a value, click K to key it.".into(),
             path: "kinema-project.json".into(),
             dialog: Dialog::None,
@@ -1688,6 +1701,13 @@ impl KinemaApp {
         ui.horizontal(|ui| {
             ui.heading("Timeline");
             ui.monospace(timecode(self.time, fps));
+            if ui
+                .selectable_label(self.graph_open, "Graph")
+                .on_hover_text("Value graph with draggable easing handles (Rotation / Opacity)")
+                .clicked()
+            {
+                self.graph_open = !self.graph_open;
+            }
             ui.small("drag a key dot to retime it · drag a layer bar's ends to trim");
         });
         let rows: Vec<TimelineRow> = self
@@ -1813,6 +1833,7 @@ impl KinemaApp {
         let mut select = None;
         let mut bar_action: Option<(Id, BarAction)> = None;
         let mut key_move: Option<(Id, Target, f64, f64)> = None;
+        let mut graph_edit: Option<(Id, Target, f64, [f32; 4])> = None;
         egui::ScrollArea::vertical()
             .id_salt("timeline")
             .show(ui, |ui| {
@@ -1844,10 +1865,18 @@ impl KinemaApp {
                         for (label, target, keys) in row.props {
                             ui.horizontal(|ui| {
                                 ui.add_space(24.0);
-                                ui.add_sized(
-                                    [90.0, 16.0],
-                                    egui::Label::new(egui::RichText::new(label).small()),
-                                );
+                                if ui
+                                    .add_sized(
+                                        [90.0, 16.0],
+                                        egui::SelectableLabel::new(
+                                            self.graph_target == Some(target),
+                                            egui::RichText::new(label).small(),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    self.graph_target = Some(target);
+                                }
                                 if let Some(res) = key_strip(
                                     ui,
                                     self.time,
@@ -1865,6 +1894,22 @@ impl KinemaApp {
                                     }
                                 }
                             });
+                        }
+                    }
+                }
+                if self.graph_open {
+                    if let (Some(id), Some(target)) = (self.selected, self.graph_target) {
+                        if let Some(layer) = self.project.comp().layer(id) {
+                            if let Some((key_time, handles)) = graph_strip(
+                                ui,
+                                self.time,
+                                duration,
+                                layer,
+                                target,
+                                &mut self.graph_drag,
+                            ) {
+                                graph_edit = Some((id, target, key_time, handles));
+                            }
                         }
                     }
                 }
@@ -1902,6 +1947,17 @@ impl KinemaApp {
             self.begin_edit();
             if let Some(l) = self.project.comp_mut().layer_mut(id) {
                 move_target_key(l, target, from, to);
+            }
+            self.frame_dirty = true;
+        }
+        if let Some((id, target, key_time, handles)) = graph_edit {
+            self.begin_edit();
+            if let Some(l) = self.project.comp_mut().layer_mut(id) {
+                let _ = match target {
+                    Target::Rotation => l.transform.rotation.set_bezier(key_time, Some(handles)),
+                    Target::Opacity => l.transform.opacity.set_bezier(key_time, Some(handles)),
+                    _ => false,
+                };
             }
             self.frame_dirty = true;
         }
@@ -2712,6 +2768,158 @@ fn key_strip(
         if let Some(p) = p {
             let t = time_at(rect, p, duration);
             return Some(StripResult::Seek(nearest_key(p.x).unwrap_or(t)));
+        }
+    }
+    None
+}
+
+/// Value graph for one scalar property: the curve over time, its keys, and the easing
+/// handles of the key nearest the playhead (drag them to reshape the interpolation).
+/// Returns the key time and the new handles when they were dragged.
+fn graph_strip(
+    ui: &mut egui::Ui,
+    playhead: f64,
+    duration: f64,
+    layer: &kinema_core::Layer,
+    target: Target,
+    drag: &mut Option<GraphDrag>,
+) -> Option<(f64, [f32; 4])> {
+    let sample: fn(&kinema_core::Layer, f64) -> f32 = match target {
+        Target::Rotation => |l, t| l.transform.rotation.at(t),
+        Target::Opacity => |l, t| l.transform.opacity.at(t),
+        _ => {
+            ui.small("The graph shows Rotation and Opacity for now.");
+            return None;
+        }
+    };
+    let keys: Vec<(f64, Option<[f32; 4]>)> = match target {
+        Target::Rotation => layer
+            .transform
+            .rotation
+            .keys
+            .iter()
+            .map(|k| (tick_to_seconds(k.time), k.bezier))
+            .collect(),
+        Target::Opacity => layer
+            .transform
+            .opacity
+            .keys
+            .iter()
+            .map(|k| (tick_to_seconds(k.time), k.bezier))
+            .collect(),
+        _ => return None,
+    };
+    if keys.len() < 2 {
+        ui.small("Add at least two keys to see the graph.");
+        return None;
+    }
+    let width = ui.available_width().max(60.0);
+    let (rect, response) =
+        ui.allocate_exact_size(EVec2::new(width, 120.0), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(22, 22, 26));
+
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (t, _) in &keys {
+        let v = sample(layer, *t);
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    if hi <= lo {
+        lo -= 1.0;
+        hi += 1.0;
+    }
+    let pad = (hi - lo) * 0.15;
+    let (lo, hi) = (lo - pad, hi + pad);
+
+    let x = |t: f64| rect.min.x + (t / duration.max(1e-6)) as f32 * rect.width();
+    let y = |v: f32| rect.max.y - ((v - lo) / (hi - lo)).clamp(0.0, 1.0) * rect.height();
+
+    let mut pts = Vec::with_capacity(161);
+    for i in 0..=160 {
+        let t = duration * i as f64 / 160.0;
+        pts.push(Pos2::new(x(t), y(sample(layer, t))));
+    }
+    painter.add(egui::Shape::line(
+        pts,
+        Stroke::new(1.0_f32, Color32::from_rgb(120, 200, 255)),
+    ));
+    for (t, _) in &keys {
+        painter.circle_filled(
+            Pos2::new(x(*t), y(sample(layer, *t))),
+            3.5,
+            Color32::from_rgb(240, 200, 90),
+        );
+    }
+    let px = x(playhead);
+    painter.line_segment(
+        [Pos2::new(px, rect.min.y), Pos2::new(px, rect.max.y)],
+        Stroke::new(1.0_f32, Color32::from_rgb(235, 80, 80)),
+    );
+
+    // Handles of the key nearest the playhead, for the segment that follows it.
+    let (i, t0) = keys
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (a.0 - playhead).abs().total_cmp(&(b.0 - playhead).abs()))
+        .map(|(i, k)| (i, k.0))?;
+    let t1 = keys.get(i + 1)?.0;
+    let (v0, v1) = (sample(layer, t0), sample(layer, t1));
+    let handles = keys[i].1.unwrap_or([0.42, 0.0, 0.58, 1.0]);
+    let kp0 = Pos2::new(x(t0), y(v0));
+    let kp1 = Pos2::new(x(t1), y(v1));
+    let h1 = Pos2::new(
+        x(t0 + handles[0] as f64 * (t1 - t0)),
+        y(v0 + handles[1] * (v1 - v0)),
+    );
+    let h2 = Pos2::new(
+        x(t0 + handles[2] as f64 * (t1 - t0)),
+        y(v0 + handles[3] * (v1 - v0)),
+    );
+    painter.line_segment([kp0, h1], Stroke::new(1.0_f32, Color32::from_gray(120)));
+    painter.line_segment([kp1, h2], Stroke::new(1.0_f32, Color32::from_gray(120)));
+    painter.circle_filled(h1, 4.0, Color32::from_rgb(240, 200, 90));
+    painter.circle_filled(h2, 4.0, Color32::from_rgb(120, 220, 255));
+
+    if response.drag_started() {
+        if let Some(p) = response.interact_pointer_pos() {
+            if h1.distance(p) <= 10.0 {
+                *drag = Some(GraphDrag::Out(t0));
+            } else if h2.distance(p) <= 10.0 {
+                *drag = Some(GraphDrag::In(t0));
+            }
+        }
+    }
+    if response.dragged() || response.drag_stopped() {
+        if let (Some(d), Some(p)) = (*drag, response.interact_pointer_pos()) {
+            let dt = match d {
+                GraphDrag::Out(t) | GraphDrag::In(t) => t,
+            };
+            if (dt - t0).abs() < 1e-9 {
+                let span_x = (x(t1) - x(t0)).max(1e-3);
+                let span_y = y(v1) - y(v0);
+                let mut next = handles;
+                let u = ((p.x - x(t0)) / span_x).clamp(0.0, 1.0);
+                let v = if span_y.abs() > 1e-3 {
+                    ((p.y - y(v0)) / span_y).clamp(-2.0, 3.0)
+                } else {
+                    0.0
+                };
+                match d {
+                    GraphDrag::Out(_) => {
+                        next[0] = u;
+                        next[1] = v;
+                    }
+                    GraphDrag::In(_) => {
+                        next[2] = u;
+                        next[3] = v;
+                    }
+                }
+                if response.drag_stopped() {
+                    *drag = None;
+                }
+                return Some((t0, next));
+            }
         }
     }
     None

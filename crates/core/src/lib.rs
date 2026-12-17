@@ -653,6 +653,27 @@ mod tests {
     }
 
     #[test]
+    fn a_key_bezier_handle_changes_the_easing() {
+        let mut p = Property::new(0.0f32);
+        p.key(0.0, 0.0);
+        p.key(1.0, 100.0);
+        // A slow start then rush: y1 = 0, x1 high.
+        assert!(p.set_bezier(0.0, Some([0.9, 0.0, 0.1, 1.0])));
+        assert_eq!(p.keys[0].interpolation, Interpolation::Bezier);
+        // x1 = 0.9: time rushes ahead of the value, so a quarter of the way in the value is far
+        // below a quarter of the range.
+        let slow = p.at(0.25);
+        assert!(slow < 15.0, "slow start: {slow}");
+        // Default ease-in-out is symmetric at the midpoint.
+        assert!(p.set_bezier(0.0, Some([0.42, 0.0, 0.58, 1.0])));
+        assert!((p.at(0.5) - 50.0).abs() < 1.0);
+        assert!(
+            !p.set_bezier(0.7, Some([0.1, 0.1, 0.9, 0.9])),
+            "no key at 0.7"
+        );
+    }
+
+    #[test]
     fn moving_a_key_keeps_its_value_and_replaces_the_target() {
         let mut p = Property::new(0.0f32);
         p.key(1.0, 10.0);

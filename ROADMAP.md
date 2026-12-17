@@ -26,7 +26,8 @@ is not the goal (and not realistic); "covers the common workflow well" is.
 - [x] Precompositions (nested comps, cycle-safe)
 - [x] Blend modes (normal, add, multiply, screen, overlay)
 - [x] Track mattes (alpha / luma, normal / inverted)
-- [ ] Full graph editor with draggable value/easing handles and presets
+- [x] Value graph editor with draggable easing handles (Rotation / Opacity) and
+      Linear/Hold/Ease/Bezier presets per key
 
 ### M4 - Effects, RAM preview and video export  [mostly done]
 - [x] Effect stack: blur, brightness, contrast, saturation, invert, grayscale,

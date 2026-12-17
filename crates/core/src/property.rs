@@ -148,6 +148,22 @@ impl<T: Animatable> Property<T> {
         }
     }
 
+    /// Sets the easing handles (`[x1, y1, x2, y2]`, normalized) of the key at `time` and
+    /// switches it to `Bezier` interpolation. `None` clears the handles (back to ease).
+    pub fn set_bezier(&mut self, time_seconds: f64, handles: Option<[f32; 4]>) -> bool {
+        let time = seconds_to_tick(time_seconds);
+        match self.keys.binary_search_by_key(&time, |k| k.time) {
+            Ok(i) => {
+                self.keys[i].bezier = handles;
+                if handles.is_some() {
+                    self.keys[i].interpolation = Interpolation::Bezier;
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Sets the interpolation of the key at `time`, if there is one.
     pub fn set_interpolation(&mut self, time_seconds: f64, interp: Interpolation) -> bool {
         let time = seconds_to_tick(time_seconds);
