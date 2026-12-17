@@ -34,6 +34,8 @@ Delete removes the selected layer, Esc pauses.
   editable numerically.
 - Text layers with editable content, animatable font size and box size, word wrap and
   Left/Center/Right alignment (rasterized with fontdue from a system font).
+- Per-layer effect stack: Blur, Brightness, Contrast, Saturation, Glow and Drop Shadow, each
+  with animatable parameters (K buttons), reorderable by add/remove order and toggled per effect.
 - Per-layer bezier masks (Add / Subtract / Intersect, inverted, animatable opacity, feather),
   applied in the renderer and respected by picking.
 - Linear, Hold, Ease and cubic-Bezier key interpolation.
@@ -56,7 +58,9 @@ are refused with an explanation instead of being misread.
 1. **Editing depth**: pen tool in the Viewer, parenting, precompositions, timeline trimming /
    keyframe dragging. (Masks, image and text layers already work.)
 2. **Keyframes**: easing handle editing in the UI and a graph editor, keyframe clipboard.
-3. **Effects**: an effect registry, starting with blur, colour and transform effects.
+3. **Effects**: more of the registry (transform, tint, directional blur), effect reordering
+   in the UI, and presets. (Blur, brightness, contrast, saturation, glow and drop shadow
+   already work.)
 4. **Export**: video (MP4/WebM) through the platform encoder; PNG export already works.
 5. **Android**: an `android_main` entry point with `android-activity`, touch gestures (pinch
    zoom, two-finger pan), and a build recipe with `cargo-ndk`.

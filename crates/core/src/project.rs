@@ -120,6 +120,69 @@ impl Mask {
     }
 }
 
+/// A linear effect-stack entry. `amount`/`amount2`/`offset` are generic animatable
+/// parameters whose meaning depends on `kind` (documented on `EffectInstance::new`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EffectKind {
+    /// amount = blur radius in pixels.
+    Blur,
+    /// amount = -100..100 brightness shift.
+    Brightness,
+    /// amount = -100..100 contrast around mid grey.
+    Contrast,
+    /// amount = -100..100 saturation around luminance.
+    Saturation,
+    /// amount = intensity 0..100, amount2 = blur radius.
+    Glow,
+    /// amount = shadow blur radius, amount2 = shadow opacity 0..100, offset = shift.
+    /// Shadow colour is black in this version.
+    DropShadow,
+}
+
+impl EffectKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            EffectKind::Blur => "Blur",
+            EffectKind::Brightness => "Brightness",
+            EffectKind::Contrast => "Contrast",
+            EffectKind::Saturation => "Saturation",
+            EffectKind::Glow => "Glow",
+            EffectKind::DropShadow => "Drop Shadow",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectInstance {
+    pub id: Id,
+    pub kind: EffectKind,
+    pub enabled: bool,
+    pub amount: Property<f32>,
+    pub amount2: Property<f32>,
+    pub offset: Property<Vec2>,
+}
+
+impl EffectInstance {
+    pub fn new(id: Id, kind: EffectKind) -> Self {
+        let (amount, amount2, offset) = match kind {
+            EffectKind::Blur => (8.0, 0.0, Vec2::ZERO),
+            EffectKind::Brightness | EffectKind::Contrast | EffectKind::Saturation => {
+                (0.0, 0.0, Vec2::ZERO)
+            }
+            EffectKind::Glow => (50.0, 12.0, Vec2::ZERO),
+            EffectKind::DropShadow => (8.0, 60.0, Vec2::new(8.0, 8.0)),
+        };
+        Self {
+            id,
+            kind,
+            enabled: true,
+            amount: Property::new(amount),
+            amount2: Property::new(amount2),
+            offset: Property::new(offset),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layer {
     pub id: Id,
@@ -133,6 +196,8 @@ pub struct Layer {
     pub enabled: bool,
     #[serde(default)]
     pub masks: Vec<Mask>,
+    #[serde(default)]
+    pub effects: Vec<EffectInstance>,
 }
 
 impl Layer {
@@ -278,6 +343,7 @@ impl Project {
             out_point: duration,
             enabled: true,
             masks: Vec::new(),
+            effects: Vec::new(),
         };
         self.comp_mut().layers.push(layer);
         id

@@ -10,8 +10,8 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2 as EVec2,
 };
 use kinema_core::{
-    tick_to_seconds, BezierPath, BezierVertex, Comp, Frame, Id, LayerKind, Mask, MaskMode, Project,
-    Property, RenderOptions, TextAlign, Vec2,
+    tick_to_seconds, BezierPath, BezierVertex, Comp, EffectInstance, EffectKind, Frame, Id,
+    LayerKind, Mask, MaskMode, Project, Property, RenderOptions, TextAlign, Vec2,
 };
 
 /// One render job for the worker thread. `gen` increases with every request so stale
@@ -66,6 +66,15 @@ enum Edit {
     MaskOpacityKey(usize),
     MaskFeather(usize, f32),
     MaskVertex(usize, usize, BezierVertex),
+    FxAdd(EffectKind),
+    FxDelete(usize),
+    FxEnabled(usize, bool),
+    FxAmount(usize, f32),
+    FxAmount2(usize, f32),
+    FxOffset(usize, Vec2),
+    FxKeyAmount(usize),
+    FxKeyAmount2(usize),
+    FxKeyOffset(usize),
     Toggle(Prop),
 }
 
@@ -760,6 +769,87 @@ impl KinemaApp {
                 ui.monospace(asset);
             });
         }
+        // Effects on this layer (linear stack, applied in order).
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.heading("Effects");
+            ui.menu_button("+ effect", |ui| {
+                for kind in [
+                    EffectKind::Blur,
+                    EffectKind::Brightness,
+                    EffectKind::Contrast,
+                    EffectKind::Saturation,
+                    EffectKind::Glow,
+                    EffectKind::DropShadow,
+                ] {
+                    if ui.button(kind.label()).clicked() {
+                        edits.push(Edit::FxAdd(kind));
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+        for (fi, fx) in layer.effects.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let mut enabled = fx.enabled;
+                if ui.checkbox(&mut enabled, "").changed() {
+                    edits.push(Edit::FxEnabled(fi, enabled));
+                }
+                ui.label(fx.kind.label());
+                if ui
+                    .small_button("x")
+                    .on_hover_text("Delete effect")
+                    .clicked()
+                {
+                    edits.push(Edit::FxDelete(fi));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                let (a_label, a2_label) = match fx.kind {
+                    EffectKind::Blur => ("Radius", ""),
+                    EffectKind::Brightness => ("Brightness", ""),
+                    EffectKind::Contrast => ("Contrast", ""),
+                    EffectKind::Saturation => ("Saturation", ""),
+                    EffectKind::Glow => ("Intensity", "Radius"),
+                    EffectKind::DropShadow => ("Blur", "Opacity"),
+                };
+                ui.small(a_label);
+                let mut a = fx.amount.at(t);
+                if ui.add(egui::DragValue::new(&mut a).speed(0.5)).changed() {
+                    edits.push(Edit::FxAmount(fi, a));
+                }
+                if key_button(ui, fx.amount.animated()) {
+                    edits.push(Edit::FxKeyAmount(fi));
+                }
+                if !a2_label.is_empty() {
+                    ui.small(a2_label);
+                    let mut a2 = fx.amount2.at(t);
+                    if ui.add(egui::DragValue::new(&mut a2).speed(0.5)).changed() {
+                        edits.push(Edit::FxAmount2(fi, a2));
+                    }
+                    if key_button(ui, fx.amount2.animated()) {
+                        edits.push(Edit::FxKeyAmount2(fi));
+                    }
+                }
+                if fx.kind == EffectKind::DropShadow {
+                    ui.small("Offset");
+                    let mut off = fx.offset.at(t);
+                    if ui
+                        .add(egui::DragValue::new(&mut off.x).speed(0.5))
+                        .changed()
+                        || ui
+                            .add(egui::DragValue::new(&mut off.y).speed(0.5))
+                            .changed()
+                    {
+                        edits.push(Edit::FxOffset(fi, off));
+                    }
+                    if key_button(ui, fx.offset.animated()) {
+                        edits.push(Edit::FxKeyOffset(fi));
+                    }
+                }
+            });
+        }
         // Masks on this layer.
         ui.separator();
         ui.horizontal(|ui| {
@@ -906,6 +996,8 @@ impl KinemaApp {
         } else {
             None
         };
+        let fx_adds = edits.iter().filter(|e| matches!(e, Edit::FxAdd(_))).count();
+        let mut new_fx_ids: Vec<Id> = (0..fx_adds).map(|_| self.project.id()).collect();
         let Some(layer) = self.project.comp_mut().layer_mut(id) else {
             return;
         };
@@ -992,6 +1084,52 @@ impl KinemaApp {
                 Edit::MaskFeather(i, v) => {
                     if let Some(m) = layer.masks.get_mut(i) {
                         m.feather = if v.is_finite() { v.max(0.0) } else { 0.0 };
+                    }
+                }
+                Edit::FxAdd(kind) => {
+                    if !new_fx_ids.is_empty() {
+                        let fx_id = new_fx_ids.remove(0);
+                        layer.effects.push(EffectInstance::new(fx_id, kind));
+                    }
+                }
+                Edit::FxDelete(i) => {
+                    if i < layer.effects.len() {
+                        layer.effects.remove(i);
+                    }
+                }
+                Edit::FxEnabled(i, v) => {
+                    if let Some(fx) = layer.effects.get_mut(i) {
+                        fx.enabled = v;
+                    }
+                }
+                Edit::FxAmount(i, v) => {
+                    if let Some(fx) = layer.effects.get_mut(i) {
+                        fx.amount.write(time, v);
+                    }
+                }
+                Edit::FxAmount2(i, v) => {
+                    if let Some(fx) = layer.effects.get_mut(i) {
+                        fx.amount2.write(time, v);
+                    }
+                }
+                Edit::FxOffset(i, v) => {
+                    if let Some(fx) = layer.effects.get_mut(i) {
+                        fx.offset.write(time, v);
+                    }
+                }
+                Edit::FxKeyAmount(i) => {
+                    if let Some(fx) = layer.effects.get_mut(i) {
+                        fx.amount.toggle_key(time);
+                    }
+                }
+                Edit::FxKeyAmount2(i) => {
+                    if let Some(fx) = layer.effects.get_mut(i) {
+                        fx.amount2.toggle_key(time);
+                    }
+                }
+                Edit::FxKeyOffset(i) => {
+                    if let Some(fx) = layer.effects.get_mut(i) {
+                        fx.offset.toggle_key(time);
                     }
                 }
                 Edit::MaskVertex(mi, vi, v) => {

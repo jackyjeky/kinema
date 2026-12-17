@@ -705,6 +705,201 @@ fn mask_allows(layer: &Layer, local: Vec2, time: f64) -> bool {
     factor.is_none_or(|f| f > 0.0)
 }
 
+fn finite_clamp(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
+}
+
+fn radius_px(raw: f32, scale: f32) -> usize {
+    (finite_clamp(raw, 0.0, 64.0, 0.0) * scale)
+        .round()
+        .clamp(0.0, 64.0) as usize
+}
+
+/// Box-blur premultiplied RGBA bytes in place (each channel separable via prefix sums).
+fn blur_rgba(data: &mut [u8], w: usize, h: usize, radius: usize) {
+    if radius == 0 {
+        return;
+    }
+    for c in 0..4 {
+        let ch: Vec<f32> = data
+            .iter()
+            .skip(c)
+            .step_by(4)
+            .map(|v| *v as f32 / 255.0)
+            .collect();
+        let blurred = box_blur(&ch, w, h, radius);
+        for (i, b) in blurred.iter().enumerate() {
+            if let Some(slot) = data.get_mut(i * 4 + c) {
+                *slot = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Apply the layer's effect stack (except DropShadow, handled at composite time)
+/// to premultiplied RGBA bytes.
+fn apply_effects(data: &mut [u8], w: u32, h: u32, layer: &Layer, time: f64, scale: f32) {
+    use crate::project::EffectKind;
+    let (wu, hu) = (w as usize, h as usize);
+    for fx in layer.effects.iter().filter(|e| e.enabled) {
+        match fx.kind {
+            EffectKind::DropShadow => {}
+            EffectKind::Blur => {
+                blur_rgba(data, wu, hu, radius_px(fx.amount.at(time), scale));
+            }
+            EffectKind::Glow => {
+                let intensity = finite_clamp(fx.amount.at(time) / 100.0, 0.0, 2.0, 0.0);
+                let radius = radius_px(fx.amount2.at(time), scale);
+                if intensity <= 0.0 || radius == 0 {
+                    continue;
+                }
+                let mut blurred = data.to_vec();
+                blur_rgba(&mut blurred, wu, hu, radius);
+                for i in (0..data.len()).step_by(4) {
+                    for c in 0..4 {
+                        if let (Some(d), Some(b)) = (data.get_mut(i + c), blurred.get(i + c)) {
+                            *d = (*d as f32 + *b as f32 * intensity)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+            EffectKind::Brightness => {
+                let delta = finite_clamp(fx.amount.at(time), -100.0, 100.0, 0.0) / 100.0 * 255.0;
+                if delta == 0.0 {
+                    continue;
+                }
+                for i in (0..data.len()).step_by(4) {
+                    let Some(a) = data.get(i + 3).copied() else {
+                        break;
+                    };
+                    let an = a as f32 / 255.0;
+                    if an <= 0.0 {
+                        continue;
+                    }
+                    for c in 0..3 {
+                        if let Some(d) = data.get_mut(i + c) {
+                            *d = (*d as f32 + delta * an).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+            EffectKind::Contrast => {
+                let factor =
+                    (1.0 + finite_clamp(fx.amount.at(time), -100.0, 100.0, 0.0) / 100.0).max(0.0);
+                for i in (0..data.len()).step_by(4) {
+                    let Some(a) = data.get(i + 3).copied() else {
+                        break;
+                    };
+                    if a == 0 {
+                        continue;
+                    }
+                    let an = a as f32 / 255.0;
+                    for c in 0..3 {
+                        if let Some(d) = data.get_mut(i + c) {
+                            let straight = *d as f32 / an / 255.0;
+                            let adj = ((straight - 0.5) * factor + 0.5).clamp(0.0, 1.0);
+                            *d = (adj * an * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+            EffectKind::Saturation => {
+                let factor =
+                    (1.0 + finite_clamp(fx.amount.at(time), -100.0, 100.0, 0.0) / 100.0).max(0.0);
+                for i in (0..data.len()).step_by(4) {
+                    let Some(a) = data.get(i + 3).copied() else {
+                        break;
+                    };
+                    if a == 0 {
+                        continue;
+                    }
+                    let an = a as f32 / 255.0;
+                    let mut rgb = [0.0_f32; 3];
+                    for c in 0..3 {
+                        rgb[c] = data[i + c] as f32 / an / 255.0;
+                    }
+                    let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                    for c in 0..3 {
+                        let adj = (lum + (rgb[c] - lum) * factor).clamp(0.0, 1.0);
+                        data[i + c] = (adj * an * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Premultiplied black shadow pixmap bytes from a layer's alpha (blurred + shifted).
+fn shadow_buffer(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    offset: Vec2,
+    blur_radius: f32,
+    opacity: f32,
+    scale: f32,
+) -> Vec<u8> {
+    let (wu, hu) = (w as usize, h as usize);
+    let radius = radius_px(blur_radius, scale);
+    let mut alpha: Vec<f32> = src
+        .iter()
+        .skip(3)
+        .step_by(4)
+        .map(|v| *v as f32 / 255.0)
+        .collect();
+    if radius > 0 {
+        alpha = box_blur(&alpha, wu, hu, radius);
+    }
+    let op = finite_clamp(opacity, 0.0, 100.0, 0.0) / 100.0;
+    let ox = (finite_clamp(offset.x, -4096.0, 4096.0, 0.0) * scale).round() as i32;
+    let oy = (finite_clamp(offset.y, -4096.0, 4096.0, 0.0) * scale).round() as i32;
+    let mut out = vec![0_u8; wu * hu * 4];
+    for y in 0..hu {
+        for x in 0..wu {
+            let sx = x as i32 - ox;
+            let sy = y as i32 - oy;
+            if sx < 0 || sy < 0 || sx >= wu as i32 || sy >= hu as i32 {
+                continue;
+            }
+            let a = alpha[(sy as usize) * wu + sx as usize] * op;
+            if a > 0.0 {
+                out[(y * wu + x) * 4 + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Source-over composite premultiplied `src` onto `dst`, scaled by per-pixel `factor`
+/// (`None` = fully opaque factor).
+fn composite_over(dst: &mut [u8], src: &[u8], factor: Option<&[f32]>) {
+    let count = (src.len() / 4).min(dst.len() / 4);
+    for i in 0..count {
+        let base = i * 4;
+        let (Some(s), Some(d)) = (src.get(base..base + 4), dst.get_mut(base..base + 4)) else {
+            break;
+        };
+        let f = factor.and_then(|v| v.get(i).copied()).unwrap_or(1.0);
+        let sa = s[3] as f32 / 255.0 * f;
+        if sa <= 0.0 {
+            continue;
+        }
+        let inv = 1.0 - sa;
+        for c in 0..3 {
+            d[c] = (s[c] as f32 * f + d[c] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+        d[3] = (sa * 255.0 + d[3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
 pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
     let scale = if opts.scale.is_finite() {
         opts.scale.clamp(0.1, 1.0)
@@ -770,7 +965,8 @@ pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
         paint.anti_alias = true;
 
         let has_masks = layer.masks.iter().any(|m| m.enabled);
-        if !has_masks {
+        let has_effects = layer.effects.iter().any(|e| e.enabled);
+        if !has_masks && !has_effects {
             fill_shape(
                 &mut pixmap,
                 layer,
@@ -796,28 +992,30 @@ pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
                 opacity,
                 [lc[0], lc[1], lc[2], lc[3] * opacity],
             );
-            let factor = mask_factor(layer, time, transform, rw, rh, scale);
-            let src = layer_pix.data().to_vec();
-            let dst = pixmap.data_mut();
-            for (i, f) in factor.iter().enumerate() {
-                let base = i * 4;
-                let Some(s) = src.get(base..base + 4) else {
-                    break;
-                };
-                let Some(d) = dst.get_mut(base..base + 4) else {
-                    break;
-                };
-                let sa = s[3] as f32 / 255.0 * f;
-                if sa <= 0.0 {
-                    continue;
+            // Drop shadows are cast from the pristine layer alpha, under the layer.
+            let mut shadows: Vec<Vec<u8>> = Vec::new();
+            for fx in layer.effects.iter().filter(|e| e.enabled) {
+                if fx.kind == crate::project::EffectKind::DropShadow {
+                    shadows.push(shadow_buffer(
+                        layer_pix.data(),
+                        rw,
+                        rh,
+                        fx.offset.at(time),
+                        fx.amount.at(time),
+                        fx.amount2.at(time),
+                        scale,
+                    ));
                 }
-                let inv = 1.0 - sa;
-                for c in 0..3 {
-                    d[c] = (s[c] as f32 * f + d[c] as f32 * inv)
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                }
-                d[3] = (sa * 255.0 + d[3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            }
+            apply_effects(layer_pix.data_mut(), rw, rh, layer, time, scale);
+            for shadow in &shadows {
+                composite_over(pixmap.data_mut(), shadow, None);
+            }
+            if has_masks {
+                let factor = mask_factor(layer, time, transform, rw, rh, scale);
+                composite_over(pixmap.data_mut(), layer_pix.data(), Some(&factor));
+            } else {
+                composite_over(pixmap.data_mut(), layer_pix.data(), None);
             }
         }
     }

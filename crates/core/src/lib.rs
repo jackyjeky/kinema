@@ -12,7 +12,10 @@ pub mod render;
 pub mod types;
 
 pub use path::{BezierPath, BezierVertex};
-pub use project::{Comp, Layer, LayerKind, Mask, MaskMode, Project, TextAlign, Transform};
+pub use project::{
+    Comp, EffectInstance, EffectKind, Layer, LayerKind, Mask, MaskMode, Project, TextAlign,
+    Transform,
+};
 pub use property::{Animatable, Interpolation, Key, Property};
 pub use render::default_font_path;
 pub use render::{render, Frame, RenderOptions};
@@ -77,6 +80,7 @@ mod tests {
             out_point: 5.0,
             enabled: true,
             masks: Vec::new(),
+            effects: Vec::new(),
         });
         c
     }
@@ -165,6 +169,7 @@ mod tests {
             out_point: 5.0,
             enabled: true,
             masks: Vec::new(),
+            effects: Vec::new(),
         });
         assert_eq!(
             c.layer_at(0.0, Vec2::new(50.0, 50.0)),
@@ -295,6 +300,7 @@ mod tests {
             out_point: 5.0,
             enabled: true,
             masks: Vec::new(),
+            effects: Vec::new(),
         });
         let f = render(&c, 0.0, RenderOptions::default());
         assert_eq!(f.pixel(50, 50), [0, 255, 0, 255], "inside the path rect");
@@ -439,6 +445,7 @@ mod tests {
             out_point: 5.0,
             enabled: true,
             masks: Vec::new(),
+            effects: Vec::new(),
         });
         let f = render(&c, 0.0, RenderOptions::default());
         let _ = std::fs::remove_file(&path);
@@ -473,6 +480,7 @@ mod tests {
             out_point: 5.0,
             enabled: true,
             masks: Vec::new(),
+            effects: Vec::new(),
         });
         let f = render(&c, 0.0, RenderOptions::default());
         let inked = (0..100_u32)
@@ -485,6 +493,82 @@ mod tests {
             c.layer_at(0.0, Vec2::new(50.0, 50.0)),
             Some(12),
             "text picks by its box"
+        );
+    }
+
+    #[test]
+    fn a_blur_effect_spreads_the_layer_edges() {
+        let mut c = rect_comp(); // 20x20 red at 40..60
+        let mut fx = EffectInstance::new(21, EffectKind::Blur);
+        fx.amount = Property::new(8.0);
+        c.layers[0].effects.push(fx);
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(f.pixel(50, 50), [255, 0, 0, 255], "centre stays solid");
+        let edge = f.pixel(36, 50);
+        assert!(edge[0] > 20, "blur bleeds red outside the rect: {edge:?}");
+    }
+
+    #[test]
+    fn brightness_contrast_and_saturation_respond_to_amount() {
+        let mut c = rect_comp();
+        c.layers[0].color = Property::new([0.2, 0.2, 0.2, 1.0]);
+        let mut bright = EffectInstance::new(22, EffectKind::Brightness);
+        bright.amount = Property::new(40.0);
+        c.layers[0].effects.push(bright);
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert!(
+            f.pixel(50, 50)[0] > 120,
+            "brightened grey: {:?}",
+            f.pixel(50, 50)
+        );
+
+        let mut c = rect_comp();
+        let mut con = EffectInstance::new(23, EffectKind::Contrast);
+        con.amount = Property::new(-100.0);
+        c.layers[0].effects.push(con);
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(
+            f.pixel(50, 50),
+            [128, 128, 128, 255],
+            "contrast -100 flattens to mid grey"
+        );
+
+        let mut c = rect_comp();
+        let mut sat = EffectInstance::new(24, EffectKind::Saturation);
+        sat.amount = Property::new(-100.0);
+        c.layers[0].effects.push(sat);
+        let f = render(&c, 0.0, RenderOptions::default());
+        let [r, g, b, _] = f.pixel(50, 50);
+        assert!(
+            r == g && g == b && r > 30 && r < 90,
+            "desaturated red is luminance grey: {r},{g},{b}"
+        );
+    }
+
+    #[test]
+    fn a_drop_shadow_lands_at_its_offset() {
+        let mut c = rect_comp();
+        c.background = [1.0, 1.0, 1.0, 1.0];
+        let mut fx = EffectInstance::new(25, EffectKind::DropShadow);
+        fx.amount = Property::new(0.0);
+        fx.amount2 = Property::new(100.0);
+        fx.offset = Property::new(Vec2::new(10.0, 0.0));
+        c.layers[0].effects.push(fx);
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(
+            f.pixel(50, 50),
+            [255, 0, 0, 255],
+            "layer itself drawn on top"
+        );
+        assert_eq!(
+            f.pixel(65, 50),
+            [0, 0, 0, 255],
+            "black shadow shifted right by 10"
+        );
+        assert_eq!(
+            f.pixel(35, 50),
+            [255, 255, 255, 255],
+            "no shadow on the left"
         );
     }
 
