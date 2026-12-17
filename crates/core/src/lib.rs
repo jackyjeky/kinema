@@ -13,8 +13,8 @@ pub mod types;
 
 pub use path::{BezierPath, BezierVertex};
 pub use project::{
-    BlendMode, Comp, EffectInstance, EffectKind, Layer, LayerKind, Mask, MaskMode, Project,
-    TextAlign, Transform,
+    BlendMode, Comp, EffectInstance, EffectKind, Layer, LayerKind, Mask, MaskMode, MatteMode,
+    Project, TextAlign, Transform,
 };
 pub use property::{Animatable, Interpolation, Key, Property};
 pub use render::default_font_path;
@@ -85,6 +85,8 @@ mod tests {
             effects: Vec::new(),
             parent: None,
             blend: BlendMode::Normal,
+            matte: None,
+            matte_mode: MatteMode::Alpha,
         });
         c
     }
@@ -176,6 +178,8 @@ mod tests {
             effects: Vec::new(),
             parent: None,
             blend: BlendMode::Normal,
+            matte: None,
+            matte_mode: MatteMode::Alpha,
         });
         assert_eq!(
             c.layer_at(0.0, Vec2::new(50.0, 50.0)),
@@ -309,6 +313,8 @@ mod tests {
             effects: Vec::new(),
             parent: None,
             blend: BlendMode::Normal,
+            matte: None,
+            matte_mode: MatteMode::Alpha,
         });
         let f = render(&c, 0.0, RenderOptions::default());
         assert_eq!(f.pixel(50, 50), [0, 255, 0, 255], "inside the path rect");
@@ -456,6 +462,8 @@ mod tests {
             effects: Vec::new(),
             parent: None,
             blend: BlendMode::Normal,
+            matte: None,
+            matte_mode: MatteMode::Alpha,
         });
         let f = render(&c, 0.0, RenderOptions::default());
         let _ = std::fs::remove_file(&path);
@@ -493,6 +501,8 @@ mod tests {
             effects: Vec::new(),
             parent: None,
             blend: BlendMode::Normal,
+            matte: None,
+            matte_mode: MatteMode::Alpha,
         });
         let f = render(&c, 0.0, RenderOptions::default());
         let inked = (0..100_u32)
@@ -630,6 +640,8 @@ mod tests {
             effects: Vec::new(),
             parent: None,
             blend: BlendMode::Normal,
+            matte: None,
+            matte_mode: MatteMode::Alpha,
         });
         assert!(c.move_layer(id, 1), "the first layer goes up");
         assert_eq!(c.layers[1].id, id);
@@ -663,6 +675,8 @@ mod tests {
             effects: Vec::new(),
             parent: None,
             blend: BlendMode::Normal,
+            matte: None,
+            matte_mode: MatteMode::Alpha,
         });
         assert!(c.set_parent(child, Some(30)));
         // The child's origin (50,50) in parent space is rotated 90 deg -> (-50,50),
@@ -793,6 +807,53 @@ mod tests {
             (f.pixel(50, 50)[0] as i32 - 128).abs() <= 2,
             "normal replaces"
         );
+    }
+
+    #[test]
+    fn a_track_matte_limits_the_layer_to_the_matte_shape() {
+        let mut c = rect_comp(); // 20x20 red at 50,50
+        let matte_id = 40;
+        c.layers.push(Layer {
+            id: matte_id,
+            name: "Matte".into(),
+            kind: LayerKind::Rect {
+                size: Property::new(Vec2::new(4.0, 4.0)),
+            },
+            color: Property::new([1.0, 1.0, 1.0, 1.0]),
+            transform: Transform::at(Vec2::new(50.0, 50.0)),
+            in_point: 0.0,
+            out_point: 5.0,
+            enabled: true,
+            masks: Vec::new(),
+            effects: Vec::new(),
+            parent: None,
+            blend: BlendMode::Normal,
+            matte: None,
+            matte_mode: MatteMode::Alpha,
+        });
+        c.layers[0].matte = Some(matte_id);
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(
+            f.pixel(50, 50),
+            [255, 0, 0, 255],
+            "red shows through the matte"
+        );
+        assert_eq!(f.pixel(45, 50), [0, 0, 0, 255], "outside the matte nothing");
+        assert_eq!(
+            f.pixel(50, 45),
+            [0, 0, 0, 255],
+            "the matte layer itself is not drawn"
+        );
+        // Inverted alpha flips it.
+        c.layers[0].matte_mode = MatteMode::AlphaInverted;
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(f.pixel(50, 50), [0, 0, 0, 255], "inverted hides the middle");
+        assert_eq!(f.pixel(45, 50), [255, 0, 0, 255], "and shows the rest");
+        // Luma with a black matte shows nothing.
+        c.layers[0].matte_mode = MatteMode::Luma;
+        c.layers[1].color = Property::new([0.0, 0.0, 0.0, 1.0]);
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(f.pixel(50, 50), [0, 0, 0, 255], "luma 0 hides");
     }
 
     #[test]

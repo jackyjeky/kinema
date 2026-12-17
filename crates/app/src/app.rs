@@ -59,6 +59,8 @@ enum Edit {
     Parent(Option<Id>),
     PrecompComp(Id),
     Blend(BlendMode),
+    Matte(Option<Id>),
+    MatteMode(kinema_core::MatteMode),
     InterpKey(Prop, kinema_core::Interpolation),
     InOut(f64, f64),
     PathVertex(usize, BezierVertex),
@@ -186,6 +188,8 @@ pub struct KinemaApp {
     texture_dirty: bool,
     frame_dirty: bool,
     zoom: f32,
+    /// Viewer pan in screen pixels (two-finger drag / middle mouse drag).
+    pan: EVec2,
     tool: Tool,
     /// The vertex the pen is currently dragging a tangent for.
     pen_vertex: Option<usize>,
@@ -239,6 +243,7 @@ impl KinemaApp {
             texture_dirty: false,
             frame_dirty: true,
             zoom: 1.0,
+            pan: EVec2::ZERO,
             tool: Tool::Select,
             pen_vertex: None,
             preview_scale: 1.0,
@@ -703,6 +708,7 @@ impl KinemaApp {
             ui.separator();
             if ui.button("Fit").clicked() {
                 self.zoom = 1.0;
+                self.pan = EVec2::ZERO;
             }
             if ui.button("-").clicked() {
                 self.zoom = (self.zoom / 1.25).clamp(0.05, 16.0);
@@ -711,6 +717,26 @@ impl KinemaApp {
                 self.zoom = (self.zoom * 1.25).clamp(0.05, 16.0);
             }
             ui.monospace(format!("{:.0}%", self.zoom * 100.0));
+            ui.separator();
+            // Touch-first: every keyboard action also has a button.
+            if ui
+                .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
+                .clicked()
+            {
+                self.undo();
+            }
+            if ui
+                .add_enabled(!self.redo.is_empty(), egui::Button::new("Redo"))
+                .clicked()
+            {
+                self.redo();
+            }
+            if ui
+                .add_enabled(self.selected.is_some(), egui::Button::new("Delete"))
+                .clicked()
+            {
+                self.delete_selected();
+            }
             ui.separator();
             ui.label("Preview:");
             for (label, scale) in [("Full", 1.0_f32), ("1/2", 0.5), ("1/4", 0.25)] {
@@ -975,6 +1001,47 @@ impl KinemaApp {
                     }
                 }
             });
+        // Track matte: another layer limits this one (and stops drawing itself).
+        let matte_name = layer
+            .matte
+            .and_then(|mid| self.project.comp().layer(mid))
+            .map(|l| l.name.clone());
+        egui::ComboBox::from_label("Matte")
+            .selected_text(matte_name.unwrap_or_else(|| "None".to_string()))
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(layer.matte.is_none(), "None").clicked() {
+                    edits.push(Edit::Matte(None));
+                }
+                for other in self.project.comp().layers.iter() {
+                    if other.id == id {
+                        continue;
+                    }
+                    if ui
+                        .selectable_label(layer.matte == Some(other.id), &other.name)
+                        .clicked()
+                    {
+                        edits.push(Edit::Matte(Some(other.id)));
+                    }
+                }
+            });
+        if layer.matte.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("Matte type");
+                for mode in [
+                    kinema_core::MatteMode::Alpha,
+                    kinema_core::MatteMode::AlphaInverted,
+                    kinema_core::MatteMode::Luma,
+                    kinema_core::MatteMode::LumaInverted,
+                ] {
+                    if ui
+                        .selectable_label(layer.matte_mode == mode, mode.label())
+                        .clicked()
+                    {
+                        edits.push(Edit::MatteMode(mode));
+                    }
+                }
+            });
+        }
         // Parenting: choose another layer whose transform this one follows.
         let parent_name = layer
             .parent
@@ -1268,6 +1335,8 @@ impl KinemaApp {
             match e {
                 Edit::Parent(p) => parent_edit = Some(p),
                 Edit::Blend(m) => layer.blend = m,
+                Edit::Matte(m) => layer.matte = m,
+                Edit::MatteMode(m) => layer.matte_mode = m,
                 Edit::InterpKey(p, interp) => {
                     let _ = match p {
                         Prop::Anchor => layer.transform.anchor.set_interpolation(time, interp),
@@ -1823,7 +1892,8 @@ impl KinemaApp {
             .min((rect.height() - 40.0) / ch)
             .max(0.01)
             * self.zoom;
-        let image_rect = Rect::from_center_size(rect.center(), EVec2::new(cw * scale, ch * scale));
+        let image_rect =
+            Rect::from_center_size(rect.center() + self.pan, EVec2::new(cw * scale, ch * scale));
         painter.rect_filled(image_rect, Rounding::ZERO, Color32::from_gray(38));
         if let Some(t) = &self.texture {
             painter.image(
@@ -1842,6 +1912,23 @@ impl KinemaApp {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
             if scroll != 0.0 {
                 self.zoom = (self.zoom * (1.0 + scroll * 0.002)).clamp(0.05, 16.0);
+            }
+        }
+        // Touch: pinch to zoom and a two-finger drag to pan (Android phones).
+        if response.hovered() {
+            let (zoom_delta, pan_delta, two_finger) = ui.input(|i| match i.multi_touch() {
+                Some(t) => (t.zoom_delta, t.translation_delta, true),
+                None => (1.0, EVec2::ZERO, false),
+            });
+            if two_finger {
+                if (zoom_delta - 1.0).abs() > 1e-3 {
+                    self.zoom = (self.zoom * zoom_delta).clamp(0.05, 16.0);
+                }
+                self.pan += pan_delta;
+            }
+            // Middle mouse drag pans on desktop too.
+            if response.dragged_by(egui::PointerButton::Middle) {
+                self.pan += response.drag_delta();
             }
         }
         let comp_point = |p: Pos2| {

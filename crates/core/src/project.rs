@@ -122,6 +122,37 @@ impl BlendMode {
     }
 }
 
+/// How a track matte layer limits the layer it is attached to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MatteMode {
+    /// Show the layer where the matte is opaque.
+    #[default]
+    Alpha,
+    AlphaInverted,
+    /// Show the layer by the matte's luminance.
+    Luma,
+    LumaInverted,
+}
+
+impl MatteMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            MatteMode::Alpha => "Alpha",
+            MatteMode::AlphaInverted => "Alpha Inv",
+            MatteMode::Luma => "Luma",
+            MatteMode::LumaInverted => "Luma Inv",
+        }
+    }
+
+    pub fn inverted(&self) -> bool {
+        matches!(self, MatteMode::AlphaInverted | MatteMode::LumaInverted)
+    }
+
+    pub fn luma(&self) -> bool {
+        matches!(self, MatteMode::Luma | MatteMode::LumaInverted)
+    }
+}
+
 /// How a mask combines with the running mask factor (applied in list order).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MaskMode {
@@ -247,6 +278,12 @@ pub struct Layer {
     pub parent: Option<Id>,
     #[serde(default)]
     pub blend: BlendMode,
+    /// A layer used as this layer's track matte (it is then not drawn on its own, as in
+    /// After Effects).
+    #[serde(default)]
+    pub matte: Option<Id>,
+    #[serde(default)]
+    pub matte_mode: MatteMode,
 }
 
 impl Layer {
@@ -439,6 +476,8 @@ impl Project {
             effects: Vec::new(),
             parent: None,
             blend: BlendMode::Normal,
+            matte: None,
+            matte_mode: MatteMode::Alpha,
         };
         self.comp_mut().layers.push(layer);
         id

@@ -34,6 +34,8 @@ Delete removes the selected layer, Esc pauses.
   editable numerically.
 - Text layers with editable content, animatable font size and box size, word wrap and
   Left/Center/Right alignment (rasterized with fontdue from a system font).
+- Blend modes per layer (Normal/Add/Multiply/Screen/Overlay) and track mattes
+  (Alpha/Luma, normal or inverted) from any other layer.
 - Per-layer effect stack: Blur, Brightness, Contrast, Saturation, Glow and Drop Shadow, each
   with animatable parameters (K buttons), reorderable by add/remove order and toggled per effect.
 - Per-layer bezier masks (Add / Subtract / Intersect, inverted, animatable opacity, feather),

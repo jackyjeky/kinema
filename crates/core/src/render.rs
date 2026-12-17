@@ -1139,9 +1139,12 @@ fn render_comps(comps: &[Comp], comp: &Comp, time: f64, opts: RenderOptions, dep
     let bg = comp.background;
     pixmap.fill(color(bg[0], bg[1], bg[2], bg[3]));
     let ts = Transform::from_scale(scale, scale);
+    // Layers used as a track matte are not drawn on their own (as in After Effects).
+    let matte_sources: std::collections::HashSet<crate::types::Id> =
+        comp.layers.iter().filter_map(|l| l.matte).collect();
 
     for layer in &comp.layers {
-        if !layer.visible_at(time) {
+        if !layer.visible_at(time) || matte_sources.contains(&layer.id) {
             continue;
         }
         let opacity = (layer.transform.opacity.at(time) / 100.0).clamp(0.0, 1.0);
@@ -1167,7 +1170,8 @@ fn render_comps(comps: &[Comp], comp: &Comp, time: f64, opts: RenderOptions, dep
         let has_masks = layer.masks.iter().any(|m| m.enabled);
         let has_effects = layer.effects.iter().any(|e| e.enabled);
         let has_blend = layer.blend != crate::project::BlendMode::Normal;
-        if !has_masks && !has_effects && !has_blend {
+        let has_matte = layer.matte.is_some();
+        if !has_masks && !has_effects && !has_blend && !has_matte {
             fill_shape(
                 &mut pixmap,
                 comps,
@@ -1215,6 +1219,75 @@ fn render_comps(comps: &[Comp], comp: &Comp, time: f64, opts: RenderOptions, dep
             apply_effects(layer_pix.data_mut(), rw, rh, layer, time, scale);
             for shadow in &shadows {
                 composite_over(pixmap.data_mut(), shadow, None);
+            }
+            // Track matte: the matte layer's alpha (or luma) scales this layer's pixels.
+            if let Some(matte_id) = layer.matte {
+                if let Some(matte_layer) = comp.layers.iter().find(|l| l.id == matte_id) {
+                    if let Some(mut mp) = Pixmap::new(rw, rh) {
+                        let mworld = world_transform(comp, matte_layer, time);
+                        let mtransform = Transform::from_row(
+                            mworld.m.x_axis.x * scale,
+                            mworld.m.x_axis.y * scale,
+                            mworld.m.y_axis.x * scale,
+                            mworld.m.y_axis.y * scale,
+                            mworld.t.x * scale,
+                            mworld.t.y * scale,
+                        );
+                        let mopacity =
+                            (matte_layer.transform.opacity.at(time) / 100.0).clamp(0.0, 1.0);
+                        let mc = matte_layer.color.at(time);
+                        let mut mpaint = Paint::default();
+                        mpaint.set_color(color(mc[0], mc[1], mc[2], mc[3] * mopacity));
+                        mpaint.anti_alias = true;
+                        fill_shape(
+                            &mut mp,
+                            comps,
+                            matte_layer,
+                            time,
+                            mtransform,
+                            ts,
+                            &mpaint,
+                            w,
+                            h,
+                            mopacity,
+                            [mc[0], mc[1], mc[2], mc[3] * mopacity],
+                            depth,
+                        );
+                        let luma = layer.matte_mode.luma();
+                        let inverted = layer.matte_mode.inverted();
+                        let matte_data = mp.data();
+                        let matte_alpha: Vec<f32> = (0..matte_data.len() / 4)
+                            .map(|i| {
+                                let px = &matte_data[i * 4..i * 4 + 4];
+                                let a = px[3] as f32 / 255.0;
+                                let mut f = if luma {
+                                    if a > 0.0 {
+                                        let r = px[0] as f32 / 255.0 / a;
+                                        let g = px[1] as f32 / 255.0 / a;
+                                        let b = px[2] as f32 / 255.0 / a;
+                                        (0.2126 * r + 0.7152 * g + 0.0722 * b) * a
+                                    } else {
+                                        0.0
+                                    }
+                                } else {
+                                    a
+                                };
+                                if inverted {
+                                    f = 1.0 - f;
+                                }
+                                f.clamp(0.0, 1.0)
+                            })
+                            .collect();
+                        let data = layer_pix.data_mut();
+                        for (i, f) in matte_alpha.iter().enumerate() {
+                            for c in 0..4 {
+                                if let Some(d) = data.get_mut(i * 4 + c) {
+                                    *d = (*d as f32 * f).round().clamp(0.0, 255.0) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if has_masks {
                 let factor = mask_factor(layer, time, transform, rw, rh, scale);
