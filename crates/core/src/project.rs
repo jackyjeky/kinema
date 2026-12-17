@@ -212,6 +212,14 @@ pub enum EffectKind {
     /// amount = shadow blur radius, amount2 = shadow opacity 0..100, offset = shift.
     /// Shadow colour is black in this version.
     DropShadow,
+    /// amount = mix 0..100 between the original and its inverted colour.
+    Invert,
+    /// amount = mix 0..100 between the original and luminance grey.
+    Grayscale,
+    /// amount = blur length in pixels, amount2 = direction in degrees.
+    DirectionalBlur,
+    /// amount = scale percent, amount2 = rotation degrees, offset = position shift.
+    Transform,
 }
 
 impl EffectKind {
@@ -223,6 +231,10 @@ impl EffectKind {
             EffectKind::Saturation => "Saturation",
             EffectKind::Glow => "Glow",
             EffectKind::DropShadow => "Drop Shadow",
+            EffectKind::Invert => "Invert",
+            EffectKind::Grayscale => "Grayscale",
+            EffectKind::DirectionalBlur => "Directional Blur",
+            EffectKind::Transform => "Transform",
         }
     }
 }
@@ -246,6 +258,9 @@ impl EffectInstance {
             }
             EffectKind::Glow => (50.0, 12.0, Vec2::ZERO),
             EffectKind::DropShadow => (8.0, 60.0, Vec2::new(8.0, 8.0)),
+            EffectKind::Invert | EffectKind::Grayscale => (100.0, 0.0, Vec2::ZERO),
+            EffectKind::DirectionalBlur => (12.0, 0.0, Vec2::ZERO),
+            EffectKind::Transform => (100.0, 0.0, Vec2::ZERO),
         };
         Self {
             id,

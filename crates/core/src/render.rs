@@ -968,6 +968,103 @@ fn apply_effects(data: &mut [u8], w: u32, h: u32, layer: &Layer, time: f64, scal
                     }
                 }
             }
+            EffectKind::Invert | EffectKind::Grayscale => {
+                let mix = finite_clamp(fx.amount.at(time), 0.0, 100.0, 0.0) / 100.0;
+                if mix <= 0.0 {
+                    continue;
+                }
+                let grey = fx.kind == EffectKind::Grayscale;
+                for i in (0..data.len()).step_by(4) {
+                    let Some(a) = data.get(i + 3).copied() else {
+                        break;
+                    };
+                    if a == 0 {
+                        continue;
+                    }
+                    let an = a as f32 / 255.0;
+                    let mut rgb = [0.0_f32; 3];
+                    for c in 0..3 {
+                        rgb[c] = data[i + c] as f32 / 255.0 / an;
+                    }
+                    let lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                    for c in 0..3 {
+                        let target = if grey { lum } else { 1.0 - rgb[c] };
+                        let out = rgb[c] + (target - rgb[c]) * mix;
+                        data[i + c] = (out * an * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            EffectKind::DirectionalBlur => {
+                let length = radius_px(fx.amount.at(time), scale) as f32;
+                if length <= 0.0 {
+                    continue;
+                }
+                let angle = finite_clamp(fx.amount2.at(time), -3600.0, 3600.0, 0.0).to_radians();
+                let (dx, dy) = (angle.cos(), angle.sin());
+                let src = data.to_vec();
+                const TAPS: usize = 8;
+                for y in 0..hu {
+                    for x in 0..wu {
+                        let mut acc = [0.0_f32; 4];
+                        let mut n = 0.0_f32;
+                        for k in 0..TAPS {
+                            let t = (k as f32 / (TAPS - 1) as f32 - 0.5) * length;
+                            let sxf = x as f32 + dx * t;
+                            let syf = y as f32 + dy * t;
+                            if sxf < 0.0 || syf < 0.0 || sxf >= wu as f32 || syf >= hu as f32 {
+                                continue;
+                            }
+                            let si = (syf as usize * wu + sxf as usize) * 4;
+                            if let Some(px) = src.get(si..si + 4) {
+                                for (c, v) in px.iter().enumerate() {
+                                    acc[c] += *v as f32;
+                                }
+                                n += 1.0;
+                            }
+                        }
+                        if n > 0.0 {
+                            let di = (y * wu + x) * 4;
+                            for c in 0..4 {
+                                data[di + c] = (acc[c] / n).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                    }
+                }
+            }
+            EffectKind::Transform => {
+                let s = finite_clamp(fx.amount.at(time), 1.0, 1000.0, 100.0) / 100.0;
+                let rot = finite_clamp(fx.amount2.at(time), -3600.0, 3600.0, 0.0).to_radians();
+                let off = fx.offset.at(time);
+                let (ox, oy) = (
+                    finite_clamp(off.x, -4096.0, 4096.0, 0.0) * scale,
+                    finite_clamp(off.y, -4096.0, 4096.0, 0.0) * scale,
+                );
+                if (s - 1.0).abs() < 1e-3 && rot.abs() < 1e-4 && ox == 0.0 && oy == 0.0 {
+                    continue;
+                }
+                let src = data.to_vec();
+                let (cos, sin) = ((rot.cos() / s), (rot.sin() / s));
+                let (cx, cy) = (wu as f32 / 2.0, hu as f32 / 2.0);
+                for y in 0..hu {
+                    for x in 0..wu {
+                        let px = x as f32 - cx - ox;
+                        let py = y as f32 - cy - oy;
+                        let sxf = cos * px + sin * py + cx;
+                        let syf = -sin * px + cos * py + cy;
+                        let di = (y * wu + x) * 4;
+                        if sxf < 0.0 || syf < 0.0 || sxf >= wu as f32 || syf >= hu as f32 {
+                            for c in 0..4 {
+                                data[di + c] = 0;
+                            }
+                            continue;
+                        }
+                        let si = (syf as usize * wu + sxf as usize) * 4;
+                        if let Some(px) = src.get(si..si + 4) {
+                            data[di..di + 4].copy_from_slice(px);
+                        }
+                    }
+                }
+            }
             EffectKind::Saturation => {
                 let factor =
                     (1.0 + finite_clamp(fx.amount.at(time), -100.0, 100.0, 0.0) / 100.0).max(0.0);

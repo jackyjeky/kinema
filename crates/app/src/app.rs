@@ -1082,8 +1082,12 @@ impl KinemaApp {
                     EffectKind::Brightness,
                     EffectKind::Contrast,
                     EffectKind::Saturation,
+                    EffectKind::Invert,
+                    EffectKind::Grayscale,
+                    EffectKind::DirectionalBlur,
                     EffectKind::Glow,
                     EffectKind::DropShadow,
+                    EffectKind::Transform,
                 ] {
                     if ui.button(kind.label()).clicked() {
                         edits.push(Edit::FxAdd(kind));
@@ -1114,8 +1118,12 @@ impl KinemaApp {
                     EffectKind::Brightness => ("Brightness", ""),
                     EffectKind::Contrast => ("Contrast", ""),
                     EffectKind::Saturation => ("Saturation", ""),
+                    EffectKind::Invert => ("Mix", ""),
+                    EffectKind::Grayscale => ("Mix", ""),
+                    EffectKind::DirectionalBlur => ("Length", "Angle"),
                     EffectKind::Glow => ("Intensity", "Radius"),
                     EffectKind::DropShadow => ("Blur", "Opacity"),
+                    EffectKind::Transform => ("Scale %", "Rotation"),
                 };
                 ui.small(a_label);
                 let mut a = fx.amount.at(t);
@@ -1135,7 +1143,7 @@ impl KinemaApp {
                         edits.push(Edit::FxKeyAmount2(fi));
                     }
                 }
-                if fx.kind == EffectKind::DropShadow {
+                if matches!(fx.kind, EffectKind::DropShadow | EffectKind::Transform) {
                     ui.small("Offset");
                     let mut off = fx.offset.at(t);
                     if ui

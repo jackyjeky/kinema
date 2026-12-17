@@ -568,6 +568,51 @@ mod tests {
     }
 
     #[test]
+    fn invert_grayscale_directional_blur_and_transform_effects() {
+        let mut c = rect_comp(); // red 20x20 at 50,50
+        c.layers[0]
+            .effects
+            .push(EffectInstance::new(31, EffectKind::Invert));
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(f.pixel(50, 50), [0, 255, 255, 255], "red inverts to cyan");
+
+        let mut c = rect_comp();
+        c.layers[0]
+            .effects
+            .push(EffectInstance::new(32, EffectKind::Grayscale));
+        let f = render(&c, 0.0, RenderOptions::default());
+        let [r, g, b, _] = f.pixel(50, 50);
+        assert!(
+            r == g && g == b && (r as i32 - 54).abs() <= 2,
+            "luminance grey: {r},{g},{b}"
+        );
+
+        let mut c = rect_comp();
+        let mut dir = EffectInstance::new(33, EffectKind::DirectionalBlur);
+        dir.amount = Property::new(16.0);
+        c.layers[0].effects.push(dir);
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert!(
+            f.pixel(65, 50)[0] > 10,
+            "horizontal blur smears right: {:?}",
+            f.pixel(65, 50)
+        );
+        assert_eq!(f.pixel(50, 65), [0, 0, 0, 255], "and not vertically");
+
+        let mut c = rect_comp();
+        let mut tr = EffectInstance::new(34, EffectKind::Transform);
+        tr.amount = Property::new(200.0);
+        c.layers[0].effects.push(tr);
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(
+            f.pixel(33, 50),
+            [255, 0, 0, 255],
+            "scaled 2x covers x 30..70"
+        );
+        assert_eq!(f.pixel(28, 50), [0, 0, 0, 255], "but not beyond");
+    }
+
+    #[test]
     fn a_drop_shadow_lands_at_its_offset() {
         let mut c = rect_comp();
         c.background = [1.0, 1.0, 1.0, 1.0];
