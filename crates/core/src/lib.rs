@@ -1,0 +1,371 @@
+//! Kinema's core: the project model (compositions, layers, animatable properties with
+//! keyframes) and a straightforward CPU renderer that composites them at a time.
+//!
+//! Nothing here knows about a window: the app crate draws this model, and an Android build
+//! runs the same code.
+
+pub mod migration;
+pub mod path;
+pub mod project;
+pub mod property;
+pub mod render;
+pub mod types;
+
+pub use path::{BezierPath, BezierVertex};
+pub use project::{Comp, Layer, LayerKind, Project, Transform};
+pub use property::{Animatable, Interpolation, Key, Property};
+pub use render::{render, Frame, RenderOptions};
+pub use types::{seconds_to_tick, tick_to_seconds, Id, Tick, Vec2, TICKS_PER_SECOND};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_property_blends_between_keys_and_holds_at_the_ends() {
+        let mut p = Property::new(0.0f32);
+        p.key(1.0, 10.0);
+        p.key(3.0, 30.0);
+        assert_eq!(p.at(0.0), 10.0, "before the first key");
+        assert_eq!(p.at(1.0), 10.0);
+        assert_eq!(p.at(2.0), 20.0, "halfway is linear");
+        assert_eq!(p.at(3.0), 30.0);
+        assert_eq!(p.at(9.0), 30.0, "after the last key");
+        p.keys[0].interpolation = Interpolation::Hold;
+        assert_eq!(p.at(2.0), 10.0, "a hold key keeps its value");
+        p.keys[0].interpolation = Interpolation::Ease;
+        let e = p.at(1.5);
+        assert!(10.0 < e && e < 20.0, "ease stays inside: {e}");
+    }
+
+    #[test]
+    fn keys_stay_sorted_and_one_time_holds_one_key() {
+        let mut p = Property::new(0.0f32);
+        for (t, v) in [(2.0, 2.0), (0.5, 1.0), (1.0, 1.5), (2.0, 9.0)] {
+            p.key(t, v);
+        }
+        let times: Vec<_> = p.keys.iter().map(|k| tick_to_seconds(k.time)).collect();
+        assert!((times[0] - 0.5).abs() < 1e-6);
+        assert!((times[1] - 1.0).abs() < 1e-6);
+        assert!((times[2] - 2.0).abs() < 1e-6);
+        assert_eq!(p.at(2.0), 9.0, "the second key at 2.0 replaced the first");
+        assert!(p.remove_key(1.0));
+        assert!(!p.remove_key(1.0), "already gone");
+        p.toggle_key(1.0);
+        assert!(p.key_at(1.0).is_some(), "the stopwatch adds one back");
+        p.toggle_key(1.0);
+        assert!(p.key_at(1.0).is_none(), "and removes it again");
+    }
+
+    fn rect_comp() -> Comp {
+        let mut c = Comp::new(1, "Test");
+        c.width = 100;
+        c.height = 100;
+        c.frame_rate = 30.0;
+        c.duration = 5.0;
+        c.background = [0.0, 0.0, 0.0, 1.0];
+        c.layers.push(Layer {
+            id: 2,
+            name: "Rectangle 1".into(),
+            kind: LayerKind::Rect {
+                size: Property::new(Vec2::new(20.0, 20.0)),
+            },
+            color: Property::new([1.0, 0.0, 0.0, 1.0]),
+            transform: Transform::at(Vec2::new(50.0, 50.0)),
+            in_point: 0.0,
+            out_point: 5.0,
+            enabled: true,
+        });
+        c
+    }
+
+    #[test]
+    fn a_centred_rect_draws_only_where_it_is() {
+        let f = render(&rect_comp(), 0.0, RenderOptions::default());
+        assert_eq!(f.width, 100);
+        assert_eq!(f.pixel(50, 50), [255, 0, 0, 255], "inside");
+        assert_eq!(f.pixel(10, 10), [0, 0, 0, 255], "outside, the background");
+        assert_eq!(
+            f.pixel(40, 50),
+            [255, 0, 0, 255],
+            "the left edge (40) is inside"
+        );
+        assert_eq!(f.pixel(39, 50), [0, 0, 0, 255], "one before it is not");
+    }
+
+    #[test]
+    fn position_opacity_and_time_change_what_is_drawn() {
+        let mut c = rect_comp();
+        c.layers[0].transform.position = Property::new(Vec2::new(20.0, 50.0));
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(f.pixel(20, 50), [255, 0, 0, 255], "moved left");
+        assert_eq!(f.pixel(50, 50), [0, 0, 0, 255], "nothing where it was");
+        c.layers[0].transform.opacity = Property::new(50.0);
+        let f = render(&c, 0.0, RenderOptions::default());
+        let [r, _, _, a] = f.pixel(20, 50);
+        assert_eq!(a, 255, "a half-opaque red over the background stays opaque");
+        assert!((r as i32 - 128).abs() <= 2, "half red over black: {r}");
+        c.layers[0].out_point = 1.0;
+        assert_eq!(
+            render(&c, 2.0, RenderOptions::default()).pixel(20, 50),
+            [0, 0, 0, 255],
+            "past its out point"
+        );
+        assert_eq!(
+            render(&c, 0.5, RenderOptions::default()).pixel(20, 50)[0],
+            128,
+            "still inside before it"
+        );
+    }
+
+    #[test]
+    fn scale_and_rotation_of_a_rect() {
+        let mut c = rect_comp();
+        c.layers[0].transform.scale = Property::new(Vec2::new(200.0, 200.0));
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(f.pixel(30, 50), [255, 0, 0, 255], "twice as wide");
+        c.layers[0].transform.scale = Property::new(Vec2::new(100.0, 100.0));
+        c.layers[0].transform.rotation = Property::new(45.0);
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(f.pixel(50, 50), [255, 0, 0, 255], "the centre stays");
+        assert_eq!(
+            f.pixel(45, 45),
+            [255, 0, 0, 255],
+            "a corner swings in: the diamond is covered"
+        );
+        assert_eq!(
+            f.pixel(41, 41),
+            [0, 0, 0, 255],
+            "still outside the rotated square"
+        );
+    }
+
+    #[test]
+    fn a_click_finds_the_topmost_layer_under_it() {
+        let mut c = rect_comp();
+        let id = c.layers[0].id;
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(50.0, 50.0)),
+            Some(id),
+            "inside the rect"
+        );
+        assert_eq!(c.layer_at(0.0, Vec2::new(10.0, 10.0)), None, "outside it");
+        // A second, smaller rect on top wins where both are.
+        c.layers.push(Layer {
+            id: 3,
+            name: "Top".into(),
+            kind: LayerKind::Rect {
+                size: Property::new(Vec2::new(4.0, 4.0)),
+            },
+            color: Property::new([0.0, 1.0, 0.0, 1.0]),
+            transform: Transform::at(Vec2::new(50.0, 50.0)),
+            in_point: 0.0,
+            out_point: 5.0,
+            enabled: true,
+        });
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(50.0, 50.0)),
+            Some(3),
+            "the top layer wins"
+        );
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(45.0, 50.0)),
+            Some(id),
+            "the lower one shows around it"
+        );
+        c.layers[1].enabled = false;
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(50.0, 50.0)),
+            Some(id),
+            "a hidden layer is not picked"
+        );
+    }
+
+    #[test]
+    fn a_rect_with_an_anchor_offset_draws_where_hit_testing_picks_it() {
+        // Regression: renderer and hit-test must share one anchor contract (shape around
+        // local 0, anchor is the pivot at Position). Anchor (10,0) at position (50,50)
+        // therefore puts the 20px rect centre at comp x=40, spanning 30..50.
+        let mut c = rect_comp();
+        c.layers[0].transform.anchor = Property::new(Vec2::new(10.0, 0.0));
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(
+            f.pixel(35, 50),
+            [255, 0, 0, 255],
+            "drawn left of position by the anchor"
+        );
+        assert_eq!(f.pixel(55, 50), [0, 0, 0, 255], "not drawn right of it");
+        assert_eq!(c.layer_at(0.0, Vec2::new(35.0, 50.0)), Some(2));
+        assert_eq!(c.layer_at(0.0, Vec2::new(55.0, 50.0)), None);
+    }
+
+    #[test]
+    fn a_negative_scale_flips_instead_of_vanishing() {
+        let mut c = rect_comp();
+        c.layers[0].transform.scale = Property::new(Vec2::new(-100.0, 100.0));
+        c.layers[0].transform.anchor = Property::new(Vec2::new(10.0, 0.0));
+        // Flipped: centre = pos - R*S*anchor = 50 - (-10) = 60, spanning 50..70.
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(
+            f.pixel(65, 50),
+            [255, 0, 0, 255],
+            "flipped rect covers the right side"
+        );
+        assert_eq!(f.pixel(35, 50), [0, 0, 0, 255], "and not the left side");
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(65.0, 50.0)),
+            Some(2),
+            "hit-test flips too"
+        );
+        assert_eq!(c.layer_at(0.0, Vec2::new(35.0, 50.0)), None);
+    }
+
+    #[test]
+    fn bezier_keys_ease_and_rewriting_a_key_keeps_its_interpolation() {
+        let mut p = Property::new(0.0f32);
+        p.key(0.0, 0.0);
+        p.key(1.0, 100.0);
+        p.keys[0].interpolation = Interpolation::Bezier;
+        // Default handles (0.42,0,0.58,1): symmetric, so midpoint is ~50 and ends are exact.
+        assert!(
+            (p.at(0.5) - 50.0).abs() < 1.0,
+            "bezier midpoint: {}",
+            p.at(0.5)
+        );
+        assert!(p.at(0.25) < 25.0, "slow start: {}", p.at(0.25));
+        // Dragging the value (write -> key) must not reset the interpolation.
+        p.write(0.0, 5.0);
+        assert_eq!(p.keys[0].interpolation, Interpolation::Bezier);
+        assert_eq!(p.at(0.0), 5.0);
+    }
+
+    #[test]
+    fn preview_scale_shrinks_the_frame() {
+        let f = render(&rect_comp(), 0.0, RenderOptions { scale: 0.5 });
+        assert_eq!((f.width, f.height), (50, 50));
+        assert_eq!(f.pixel(25, 25), [255, 0, 0, 255], "centre stays centred");
+    }
+
+    #[test]
+    fn a_v0_project_with_float_key_times_loads_as_ticks() {
+        let mut p = Project::new();
+        p.comp_mut().layers[0]
+            .transform
+            .position
+            .key(1.5, Vec2::new(1.0, 2.0));
+        // Hand-build the old on-disk shape: no schema_version, float second times.
+        let mut v: serde_json::Value = serde_json::from_str(&p.to_json()).unwrap();
+        v.as_object_mut().unwrap().remove("schema_version");
+        let keys = v["comps"][0]["layers"][0]["transform"]["position"]["keys"]
+            .as_array_mut()
+            .unwrap();
+        keys[0]["time"] = serde_json::json!(1.5);
+        let back = Project::from_json(&v.to_string()).expect("v0 file loads");
+        assert_eq!(
+            back.schema_version, 2,
+            "v0 files migrate all the way to current"
+        );
+        let pos = back.comp().layers[0].transform.position.at(1.5);
+        assert_eq!(pos, Vec2::new(1.0, 2.0));
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused() {
+        let mut p = Project::new();
+        p.schema_version = 999;
+        assert!(Project::from_json(&p.to_json()).is_err());
+    }
+
+    #[test]
+    fn a_path_layer_draws_and_picks_like_a_shape() {
+        let mut c = rect_comp();
+        c.layers.clear();
+        c.layers.push(Layer {
+            id: 7,
+            name: "Path 1".into(),
+            kind: LayerKind::Path {
+                path: Property::new(BezierPath::rectangle(Vec2::new(40.0, 20.0))),
+            },
+            color: Property::new([0.0, 1.0, 0.0, 1.0]),
+            transform: Transform::at(Vec2::new(50.0, 50.0)),
+            in_point: 0.0,
+            out_point: 5.0,
+            enabled: true,
+        });
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(f.pixel(50, 50), [0, 255, 0, 255], "inside the path rect");
+        assert_eq!(f.pixel(50, 35), [0, 0, 0, 255], "above it (half-height 10)");
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(60.0, 50.0)),
+            Some(7),
+            "hit-test inside"
+        );
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(75.0, 50.0)),
+            None,
+            "hit-test outside"
+        );
+    }
+
+    #[test]
+    fn colour_and_shape_size_can_be_keyframed() {
+        let mut c = rect_comp();
+        let layer = &mut c.layers[0];
+        layer.color.key(0.0, [1.0, 0.0, 0.0, 1.0]);
+        layer.color.key(1.0, [0.0, 0.0, 1.0, 1.0]);
+        if let LayerKind::Rect { size } = &mut layer.kind {
+            size.key(0.0, Vec2::new(20.0, 20.0));
+            size.key(1.0, Vec2::new(60.0, 20.0));
+        }
+        let mid = render(&c, 0.5, RenderOptions::default());
+        let [r, _, b, _] = mid.pixel(50, 50);
+        assert!(
+            (r as i32 - 128).abs() <= 2 && (b as i32 - 128).abs() <= 2,
+            "halfway red->blue: {r},{b}"
+        );
+        assert_eq!(
+            mid.pixel(35, 50),
+            [128, 0, 128, 255],
+            "grown to 40 wide at t=0.5 (half 20: x 30..70)"
+        );
+    }
+
+    #[test]
+    fn a_v1_project_with_static_colour_and_size_loads_as_properties() {
+        let p = Project::new();
+        let mut v: serde_json::Value = serde_json::from_str(&p.to_json()).unwrap();
+        v["schema_version"] = serde_json::json!(1);
+        let layer = &mut v["comps"][0]["layers"][0];
+        layer["color"] = layer["color"]["value"].clone();
+        layer["kind"]["Rect"]["size"] = layer["kind"]["Rect"]["size"]["value"].clone();
+        let back = Project::from_json(&v.to_string()).expect("v1 file loads");
+        assert_eq!(back.schema_version, 2);
+        let l = back.comp().layer(back.comp().layers[0].id).unwrap();
+        assert_eq!(l.color.at(0.0), [0.95, 0.45, 0.35, 1.0]);
+        match &l.kind {
+            LayerKind::Rect { size } => assert_eq!(size.at(0.0), Vec2::new(320.0, 180.0)),
+            other => panic!("expected rect, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_frame_encodes_as_png_with_the_right_signature() {
+        let f = render(&rect_comp(), 0.0, RenderOptions::default());
+        let bytes = f.encode_png().expect("a rendered frame encodes");
+        assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10], "PNG magic");
+        assert!(
+            bytes.len() > 100,
+            "a 100x100 frame is not empty: {} bytes",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn a_project_round_trips_through_json() {
+        let p = Project::new();
+        let back = Project::from_json(&p.to_json()).unwrap();
+        assert_eq!(back.comp().layers.len(), p.comp().layers.len());
+        assert_eq!(back.comp().width, p.comp().width);
+        assert_eq!(back.next_id, p.next_id);
+    }
+}

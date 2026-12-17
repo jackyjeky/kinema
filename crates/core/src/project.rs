@@ -1,0 +1,248 @@
+//! Project model: layers, compositions, projects.
+
+use serde::{Deserialize, Serialize};
+
+use crate::migration::SCHEMA_VERSION;
+use crate::path::BezierPath;
+use crate::property::Property;
+use crate::types::{Id, Vec2};
+
+/// What a layer draws (its colour is on the layer, animatable since schema v2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum LayerKind {
+    /// Fills the whole composition.
+    Solid,
+    /// A rectangle of this (animatable) size, centred on local (0,0).
+    Rect { size: Property<Vec2> },
+    /// An ellipse of this (animatable) bounding-box size, centred on local (0,0).
+    Ellipse { size: Property<Vec2> },
+    /// A bezier path (animatable), filled with the layer colour.
+    Path { path: Property<BezierPath> },
+}
+
+impl LayerKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            LayerKind::Solid => "Solid",
+            LayerKind::Rect { .. } => "Rectangle",
+            LayerKind::Ellipse { .. } => "Ellipse",
+            LayerKind::Path { .. } => "Path",
+        }
+    }
+}
+
+/// A layer's transform. Position is where the anchor lands in the composition; scale is a
+/// percentage (100 = unchanged); rotation is degrees clockwise.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Transform {
+    pub anchor: Property<Vec2>,
+    pub position: Property<Vec2>,
+    pub scale: Property<Vec2>,
+    pub rotation: Property<f32>,
+    pub opacity: Property<f32>,
+}
+
+impl Transform {
+    pub fn at(centre: Vec2) -> Self {
+        Self {
+            anchor: Property::new(Vec2::ZERO),
+            position: Property::new(centre),
+            scale: Property::new(Vec2::new(100.0, 100.0)),
+            rotation: Property::new(0.0),
+            opacity: Property::new(100.0),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Layer {
+    pub id: Id,
+    pub name: String,
+    pub kind: LayerKind,
+    /// RGBA, 0..=1, animatable.
+    pub color: Property<[f32; 4]>,
+    pub transform: Transform,
+    pub in_point: f64,
+    pub out_point: f64,
+    pub enabled: bool,
+}
+
+impl Layer {
+    /// The layer's position (anchor included) at `time`, for the UI's handles.
+    pub fn position_at(&self, time: f64) -> Vec2 {
+        self.transform.position.at(time)
+    }
+
+    pub fn visible_at(&self, time: f64) -> bool {
+        self.enabled && time >= self.in_point && time <= self.out_point
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Comp {
+    pub id: Id,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: f64,
+    /// Seconds.
+    pub duration: f64,
+    /// RGBA, 0..=1.
+    pub background: [f32; 4],
+    /// Bottom to top in drawing order; the UI shows the last one first, as After Effects does.
+    pub layers: Vec<Layer>,
+}
+
+impl Comp {
+    pub fn new(id: Id, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            width: 1920,
+            height: 1080,
+            frame_rate: 30.0,
+            duration: 10.0,
+            background: [0.1, 0.1, 0.12, 1.0],
+            layers: Vec::new(),
+        }
+    }
+
+    pub fn centre(&self) -> Vec2 {
+        Vec2::new(self.width as f32 / 2.0, self.height as f32 / 2.0)
+    }
+
+    pub fn layer(&self, id: Id) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+
+    pub fn layer_mut(&mut self, id: Id) -> Option<&mut Layer> {
+        self.layers.iter_mut().find(|l| l.id == id)
+    }
+
+    pub fn layer_at(&self, time: f64, point: Vec2) -> Option<Id> {
+        crate::render::hit_test(self, time, point)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Project {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub comps: Vec<Comp>,
+    pub active_comp: usize,
+    pub next_id: Id,
+}
+
+fn default_schema_version() -> u32 {
+    0
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Project {
+    pub fn new() -> Self {
+        let mut next_id = 1;
+        let comp = Comp::new(next_id, "Main Comp");
+        next_id += 1;
+        let mut p = Self {
+            schema_version: SCHEMA_VERSION,
+            comps: vec![comp],
+            active_comp: 0,
+            next_id,
+        };
+        p.add_layer(
+            LayerKind::Rect {
+                size: Property::new(Vec2::new(320.0, 180.0)),
+            },
+            "Rectangle 1",
+        );
+        p
+    }
+
+    pub fn id(&mut self) -> Id {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn comp(&self) -> &Comp {
+        // Invariant (enforced by `new` and by migration on load): comps is never empty
+        // and active_comp is in range. Fall back to the first comp instead of panicking.
+        self.comps
+            .get(self.active_comp)
+            .or_else(|| self.comps.first())
+            .expect("a project always has at least one comp")
+    }
+
+    pub fn comp_mut(&mut self) -> &mut Comp {
+        if self.comps.is_empty() {
+            self.comps.push(Comp::new(1, "Main Comp"));
+        }
+        if self.active_comp >= self.comps.len() {
+            self.active_comp = 0;
+        }
+        let i = self.active_comp;
+        &mut self.comps[i]
+    }
+
+    pub fn add_layer(&mut self, kind: LayerKind, name: impl Into<String>) -> Id {
+        let id = self.id();
+        let (centre, duration) = (self.comp().centre(), self.comp().duration);
+        let color = match kind {
+            LayerKind::Solid => [0.25, 0.55, 0.95, 1.0],
+            LayerKind::Rect { .. } => [0.95, 0.45, 0.35, 1.0],
+            LayerKind::Ellipse { .. } => [0.35, 0.85, 0.55, 1.0],
+            LayerKind::Path { .. } => [0.95, 0.75, 0.35, 1.0],
+        };
+        let color = Property::new(color);
+        let layer = Layer {
+            id,
+            name: name.into(),
+            kind,
+            color,
+            transform: Transform::at(centre),
+            in_point: 0.0,
+            out_point: duration,
+            enabled: true,
+        };
+        self.comp_mut().layers.push(layer);
+        id
+    }
+
+    pub fn remove_layer(&mut self, id: Id) -> bool {
+        let comp = self.comp_mut();
+        let Some(i) = comp.layers.iter().position(|l| l.id == id) else {
+            return false;
+        };
+        comp.layers.remove(i);
+        true
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Load a project. Files newer than this build (`schema_version > SCHEMA_VERSION`) are
+    /// refused rather than silently misread. Older files are migrated first: pre-v1 files
+    /// (no `schema_version`, key times as float seconds) and v1 files (static colour/size).
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let version = value
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if version > SCHEMA_VERSION as u64 {
+            return Err(format!(
+                "project schema v{version} is newer than supported v{SCHEMA_VERSION}; update Kinema"
+            ));
+        }
+        crate::migration::migrate_value(&mut value, version);
+        let mut p: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        crate::migration::migrate(&mut p);
+        Ok(p)
+    }
+}
