@@ -80,6 +80,7 @@ enum Edit {
     MaskVertex(usize, usize, BezierVertex),
     FxAdd(EffectKind),
     FxDelete(usize),
+    FxMove(usize, i32),
     FxEnabled(usize, bool),
     FxAmount(usize, f32),
     FxAmount2(usize, f32),
@@ -381,6 +382,35 @@ impl KinemaApp {
         self.frame_dirty = true;
     }
 
+    /// Copies the selected layer, names it "... copy", nudges it and selects the copy.
+    fn duplicate_selected(&mut self) {
+        let Some(id) = self.selected else { return };
+        let Some(original) = self.project.comp().layer(id).cloned() else {
+            return;
+        };
+        self.begin_edit();
+        let new_id = self.project.id();
+        let index = self
+            .project
+            .comp()
+            .layers
+            .iter()
+            .position(|l| l.id == id)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let time = self.time;
+        let mut copy = original;
+        copy.id = new_id;
+        copy.name = format!("{} copy", copy.name);
+        let pos = copy.transform.position.at(time);
+        copy.transform
+            .position
+            .write(time, Vec2::new(pos.x + 20.0, pos.y + 20.0));
+        self.project.comp_mut().layers.insert(index, copy);
+        self.selected = Some(new_id);
+        self.frame_dirty = true;
+    }
+
     fn delete_selected(&mut self) {
         let Some(id) = self.selected else { return };
         self.begin_edit();
@@ -572,7 +602,7 @@ impl KinemaApp {
         if ctx.wants_keyboard_input() {
             return;
         }
-        let (space, left, right, undo, redo, delete, escape) = ctx.input(|i| {
+        let (space, left, right, undo, redo, delete, duplicate, escape) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::ArrowLeft),
@@ -582,6 +612,7 @@ impl KinemaApp {
                     && (i.key_pressed(egui::Key::Y)
                         || (i.modifiers.shift && i.key_pressed(egui::Key::Z))),
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                i.modifiers.command && i.key_pressed(egui::Key::D),
                 i.key_pressed(egui::Key::Escape),
             )
         });
@@ -602,6 +633,9 @@ impl KinemaApp {
         }
         if delete {
             self.delete_selected();
+        }
+        if duplicate {
+            self.duplicate_selected();
         }
         if escape {
             self.playing = false;
@@ -697,6 +731,30 @@ impl KinemaApp {
                 }
             });
             ui.menu_button("Composition", |ui| {
+                if ui.button("New Comp").clicked() {
+                    self.begin_edit();
+                    let n = self.project.comps.len() + 1;
+                    self.project.add_comp(format!("Comp {n}"));
+                    self.project.active_comp = self.project.comps.len() - 1;
+                    self.selected = None;
+                    self.frame_dirty = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        self.project.comps.len() > 1,
+                        egui::Button::new("Delete Comp"),
+                    )
+                    .clicked()
+                {
+                    self.begin_edit();
+                    let i = self.project.active_comp;
+                    self.project.comps.remove(i);
+                    self.project.active_comp = i.min(self.project.comps.len() - 1);
+                    self.selected = None;
+                    self.frame_dirty = true;
+                    ui.close_menu();
+                }
                 if ui.button("Comp Settings...").clicked() {
                     let c = self.project.comp();
                     self.comp_draft = Some(CompDraft {
@@ -759,6 +817,13 @@ impl KinemaApp {
                     self.add_layer(LayerKind::Path {
                         path: Property::new(BezierPath::rectangle(Vec2::new(320.0, 180.0))),
                     });
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(self.selected.is_some(), egui::Button::new("Duplicate"))
+                    .clicked()
+                {
+                    self.duplicate_selected();
                     ui.close_menu();
                 }
                 if ui
@@ -1234,6 +1299,12 @@ impl KinemaApp {
                     edits.push(Edit::FxEnabled(fi, enabled));
                 }
                 ui.label(fx.kind.label());
+                if ui.small_button("^").on_hover_text("Move up").clicked() {
+                    edits.push(Edit::FxMove(fi, 1));
+                }
+                if ui.small_button("v").on_hover_text("Move down").clicked() {
+                    edits.push(Edit::FxMove(fi, -1));
+                }
                 if ui
                     .small_button("x")
                     .on_hover_text("Delete effect")
@@ -1606,6 +1677,15 @@ impl KinemaApp {
                 Edit::FxDelete(i) => {
                     if i < layer.effects.len() {
                         layer.effects.remove(i);
+                    }
+                }
+                Edit::FxMove(i, delta) => {
+                    let len = layer.effects.len();
+                    if i < len && len > 1 {
+                        let j = (i as i32 + delta).clamp(0, len as i32 - 1) as usize;
+                        if i != j {
+                            layer.effects.swap(i, j);
+                        }
                     }
                 }
                 Edit::FxEnabled(i, v) => {
