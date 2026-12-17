@@ -46,7 +46,11 @@ Delete removes the selected layer, Esc pauses.
   (transform, opacity, in / out points), shown in the Viewer with fit / zoom. Rendering runs
   on a worker thread (newest request wins) and can be dropped to 1/2 or 1/4 preview resolution
   from the toolbar when scrubbing or playing.
-- Click a layer in the Viewer to select it.
+- Click a layer in the Viewer to select it; the selected layer shows a gizmo (bounding box,
+  anchor cross) with corner handles to scale and a handle to rotate, dragged in the Viewer.
+  Zoom is around the pointer, and the Viewer can be panned (middle mouse / two fingers).
+- Comp Settings dialog (name, size, frame rate, duration, background), layer rename, and
+  file access behind a `ProjectStorage` trait (desktop filesystem; Android SAF plugs in later).
 - Timeline editing: drag a key dot on a property row to retime it, drag a layer bar's ends
   to trim its in/out points (clicking the bar seeks), and move layers up/down in stacking order.
 - Parenting: a layer can follow another layer's transform (dropdown in the properties panel,

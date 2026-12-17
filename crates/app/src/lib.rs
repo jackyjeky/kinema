@@ -3,6 +3,26 @@
 
 pub mod app;
 
+/// File access behind a trait: on Android this will be backed by SAF (`content://` URIs)
+/// instead of raw paths, without changing the editor.
+pub trait ProjectStorage {
+    fn read(&self, path: &str) -> Result<String, String>;
+    fn write(&self, path: &str, data: &str) -> Result<(), String>;
+}
+
+/// Plain filesystem storage (desktop).
+pub struct DesktopStorage;
+
+impl ProjectStorage for DesktopStorage {
+    fn read(&self, path: &str) -> Result<String, String> {
+        std::fs::read_to_string(path).map_err(|e| e.to_string())
+    }
+
+    fn write(&self, path: &str, data: &str) -> Result<(), String> {
+        std::fs::write(path, data).map_err(|e| e.to_string())
+    }
+}
+
 /// Android entry point (called by the Gradle `MainActivity` wrapper through
 /// `android-activity`). Build with `cargo ndk -t arm64-v8a build --release`.
 #[cfg(target_os = "android")]

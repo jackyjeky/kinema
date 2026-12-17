@@ -62,6 +62,7 @@ enum Edit {
     Matte(Option<Id>),
     MatteMode(kinema_core::MatteMode),
     InterpKey(Prop, kinema_core::Interpolation),
+    Rename(String),
     InOut(f64, f64),
     PathVertex(usize, BezierVertex),
     PathAddVertex,
@@ -166,6 +167,7 @@ enum Dialog {
     ExportVideo,
     ExportWebm,
     AddImage,
+    CompSettings,
 }
 
 /// What a drag in the Viewer does.
@@ -174,6 +176,34 @@ enum Tool {
     Select,
     /// Adds path vertices; dragging from a new vertex bends its tangent.
     Pen,
+}
+
+/// The scale / rotate handles around a selected layer.
+#[derive(Clone, Copy, PartialEq)]
+enum GizmoHandle {
+    Scale,
+    Rotate,
+}
+
+/// A gizmo drag in progress: what it grabbed and the values at drag start.
+#[derive(Clone, Copy)]
+struct GizmoDrag {
+    handle: GizmoHandle,
+    /// Pointer minus anchor, in comp space, when the drag started.
+    start_vec: Vec2,
+    start_scale: Vec2,
+    start_rotation: f32,
+}
+
+/// Editable fields of the composition settings dialog.
+#[derive(Clone)]
+struct CompDraft {
+    name: String,
+    width: u32,
+    height: u32,
+    frame_rate: f64,
+    duration: f64,
+    background: [f32; 4],
 }
 
 pub struct KinemaApp {
@@ -202,6 +232,9 @@ pub struct KinemaApp {
     render_pending: bool,
     /// The key being dragged in the timeline: its property and original time.
     key_drag: Option<(Target, f64)>,
+    gizmo: Option<GizmoDrag>,
+    comp_draft: Option<CompDraft>,
+    storage: crate::DesktopStorage,
     status: String,
     path: String,
     dialog: Dialog,
@@ -253,6 +286,9 @@ impl KinemaApp {
             render_gen: 0,
             render_pending: false,
             key_drag: None,
+            gizmo: None,
+            comp_draft: None,
+            storage: crate::DesktopStorage,
             status: "Space plays, Ctrl+Z undoes. Drag a value, click K to key it.".into(),
             path: "kinema-project.json".into(),
             dialog: Dialog::None,
@@ -324,7 +360,8 @@ impl KinemaApp {
     }
 
     fn save(&mut self) {
-        match std::fs::write(&self.path, self.project.to_json()) {
+        use crate::ProjectStorage;
+        match self.storage.write(&self.path, &self.project.to_json()) {
             Ok(()) => self.status = format!("Saved {}", self.path),
             Err(e) => self.status = format!("Save failed: {e}"),
         }
@@ -409,9 +446,11 @@ impl KinemaApp {
     }
 
     fn open(&mut self) {
-        let result = std::fs::read_to_string(&self.path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| Project::from_json(&text).map_err(|e| e.to_string()));
+        use crate::ProjectStorage;
+        let result = self
+            .storage
+            .read(&self.path)
+            .and_then(|text| Project::from_json(&text));
         match result {
             Ok(p) => {
                 self.project = p;
@@ -621,6 +660,21 @@ impl KinemaApp {
                     .clicked()
                 {
                     self.redo();
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Composition", |ui| {
+                if ui.button("Comp Settings...").clicked() {
+                    let c = self.project.comp();
+                    self.comp_draft = Some(CompDraft {
+                        name: c.name.clone(),
+                        width: c.width,
+                        height: c.height,
+                        frame_rate: c.frame_rate,
+                        duration: c.duration,
+                        background: c.background,
+                    });
+                    self.dialog = Dialog::CompSettings;
                     ui.close_menu();
                 }
             });
@@ -862,9 +916,17 @@ impl KinemaApp {
             ui.label("Select a layer.");
             return;
         };
-        ui.heading(format!("Transform - {}", layer.name));
+        let mut name = layer.name.clone();
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut name).desired_width(180.0));
+        });
+        ui.heading("Transform");
         let t = self.time;
         let mut edits = Vec::new();
+        if name != layer.name {
+            edits.push(Edit::Rename(name));
+        }
         // Colour (animatable since schema v2).
         ui.horizontal(|ui| {
             ui.add_sized([70.0, 18.0], egui::Label::new("Color"));
@@ -1370,6 +1432,7 @@ impl KinemaApp {
         for e in edits {
             match e {
                 Edit::Parent(p) => parent_edit = Some(p),
+                Edit::Rename(s) => layer.name = s,
                 Edit::Blend(m) => layer.blend = m,
                 Edit::Matte(m) => layer.matte = m,
                 Edit::MatteMode(m) => layer.matte_mode = m,
@@ -1915,6 +1978,41 @@ impl KinemaApp {
         self.frame_dirty = true;
     }
 
+    /// Half the layer's local bounding box (for the viewer's gizmo).
+    fn layer_half_size(&self, id: Id) -> Option<EVec2> {
+        let comp = self.project.comp();
+        let layer = comp.layer(id)?;
+        let t = self.time;
+        let half = match &layer.kind {
+            LayerKind::Solid => EVec2::new(comp.width as f32 / 2.0, comp.height as f32 / 2.0),
+            LayerKind::Rect { size }
+            | LayerKind::Ellipse { size }
+            | LayerKind::Image { size, .. } => {
+                let s = size.at(t);
+                EVec2::new(s.x.abs() / 2.0, s.y.abs() / 2.0)
+            }
+            LayerKind::Text { box_size, .. } => {
+                let s = box_size.at(t);
+                EVec2::new(s.x.abs() / 2.0, s.y.abs() / 2.0)
+            }
+            LayerKind::Path { path } => {
+                let p = path.at(t);
+                let (mut mx, mut my) = (0.0_f32, 0.0_f32);
+                for v in &p.vertices {
+                    mx = mx.max(v.pos.x.abs());
+                    my = my.max(v.pos.y.abs());
+                }
+                EVec2::new(mx.max(4.0), my.max(4.0))
+            }
+            LayerKind::Precomp { comp_id } => self
+                .project
+                .comp_by_id(*comp_id)
+                .map(|c| EVec2::new(c.width as f32 / 2.0, c.height as f32 / 2.0))
+                .unwrap_or(EVec2::splat(32.0)),
+        };
+        Some(half)
+    }
+
     fn viewer(&mut self, ui: &mut egui::Ui) {
         let (cw, ch) = (
             self.project.comp().width as f32,
@@ -1947,7 +2045,15 @@ impl KinemaApp {
         if response.hovered() {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
             if scroll != 0.0 {
-                self.zoom = (self.zoom * (1.0 + scroll * 0.002)).clamp(0.05, 16.0);
+                let old = self.zoom;
+                let new_zoom = (self.zoom * (1.0 + scroll * 0.002)).clamp(0.05, 16.0);
+                // Zoom around the pointer: the comp point under it stays put.
+                let k = new_zoom / old;
+                if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+                    let c_old = rect.center() + self.pan;
+                    self.pan += (p - c_old) * (1.0 - k);
+                }
+                self.zoom = new_zoom;
             }
         }
         // Touch: pinch to zoom and a two-finger drag to pan (Android phones).
@@ -1973,6 +2079,67 @@ impl KinemaApp {
                 (p.y - image_rect.min.y) / scale,
             )
         };
+        // Gizmo of the selected layer: bounding box, anchor cross, scale corners and a
+        // rotate handle. Only in Select mode.
+        let mut gizmo_handles: Vec<(GizmoHandle, Pos2)> = Vec::new();
+        if self.tool == Tool::Select {
+            if let Some(id) = self.selected {
+                if let (Some(layer), Some(half)) =
+                    (self.project.comp().layer(id), self.layer_half_size(id))
+                {
+                    let world = world_transform(self.project.comp(), layer, self.time);
+                    let to_screen = |v: Vec2| {
+                        let c = world.apply(v);
+                        Pos2::new(
+                            image_rect.min.x + c.x * scale,
+                            image_rect.min.y + c.y * scale,
+                        )
+                    };
+                    let corners: Vec<Pos2> = [
+                        (-half.x, -half.y),
+                        (half.x, -half.y),
+                        (half.x, half.y),
+                        (-half.x, half.y),
+                    ]
+                    .iter()
+                    .map(|(x, y)| to_screen(Vec2::new(*x, *y)))
+                    .collect();
+                    painter.add(egui::Shape::closed_line(
+                        corners.clone(),
+                        Stroke::new(1.0_f32, Color32::from_rgb(120, 200, 255)),
+                    ));
+                    let a_screen = to_screen(layer.transform.anchor.at(self.time));
+                    let accent = Color32::from_rgb(255, 180, 60);
+                    painter.line_segment(
+                        [
+                            a_screen - EVec2::new(8.0, 0.0),
+                            a_screen + EVec2::new(8.0, 0.0),
+                        ],
+                        Stroke::new(1.0_f32, accent),
+                    );
+                    painter.line_segment(
+                        [
+                            a_screen - EVec2::new(0.0, 8.0),
+                            a_screen + EVec2::new(0.0, 8.0),
+                        ],
+                        Stroke::new(1.0_f32, accent),
+                    );
+                    for c in &corners {
+                        painter.rect_filled(
+                            Rect::from_center_size(*c, EVec2::splat(8.0)),
+                            Rounding::same(1.0),
+                            Color32::from_rgb(120, 200, 255),
+                        );
+                        gizmo_handles.push((GizmoHandle::Scale, *c));
+                    }
+                    let top_mid = corners[0] + (corners[1] - corners[0]) / 2.0;
+                    let dir = (top_mid - a_screen).normalized();
+                    let rot = top_mid + dir * 24.0;
+                    painter.circle_filled(rot, 4.0, accent);
+                    gizmo_handles.push((GizmoHandle::Rotate, rot));
+                }
+            }
+        }
         match self.tool {
             Tool::Select => {
                 if response.clicked() {
@@ -1980,16 +2147,87 @@ impl KinemaApp {
                         self.selected = self.project.layer_at(self.time, comp_point(p));
                     }
                 }
-                // Direct manipulation: dragging a layer in the viewer moves its Position
-                // (writing a keyframe when Position is animated, one undo step per drag burst).
                 if response.drag_started() {
                     if let Some(p) = response.interact_pointer_pos() {
-                        if let Some(hit) = self.project.layer_at(self.time, comp_point(p)) {
+                        let handle = gizmo_handles
+                            .iter()
+                            .find(|(_, hp)| hp.distance(p) <= 10.0)
+                            .map(|(h, _)| *h);
+                        if let Some(handle) = handle {
+                            if let Some(id) = self.selected {
+                                if let Some(layer) = self.project.comp().layer(id) {
+                                    let world =
+                                        world_transform(self.project.comp(), layer, self.time);
+                                    let anchor_comp =
+                                        world.apply(layer.transform.anchor.at(self.time));
+                                    let cp = comp_point(p);
+                                    self.gizmo = Some(GizmoDrag {
+                                        handle,
+                                        start_vec: Vec2::new(
+                                            cp.x - anchor_comp.x,
+                                            cp.y - anchor_comp.y,
+                                        ),
+                                        start_scale: layer.transform.scale.at(self.time),
+                                        start_rotation: layer.transform.rotation.at(self.time),
+                                    });
+                                }
+                            }
+                        } else if let Some(hit) = self.project.layer_at(self.time, comp_point(p)) {
                             self.selected = Some(hit);
                         }
                     }
                 }
-                if response.dragged() {
+                if let Some(g) = self.gizmo {
+                    if response.dragged() {
+                        if let Some(p) = response.interact_pointer_pos() {
+                            if let Some(id) = self.selected {
+                                if let Some(layer) = self.project.comp().layer(id) {
+                                    let world =
+                                        world_transform(self.project.comp(), layer, self.time);
+                                    let anchor_comp =
+                                        world.apply(layer.transform.anchor.at(self.time));
+                                    let cp = comp_point(p);
+                                    let cur = Vec2::new(cp.x - anchor_comp.x, cp.y - anchor_comp.y);
+                                    self.begin_edit();
+                                    let time = self.time;
+                                    if let Some(layer) = self.project.comp_mut().layer_mut(id) {
+                                        match g.handle {
+                                            GizmoHandle::Scale => {
+                                                let d0 = (g.start_vec.x * g.start_vec.x
+                                                    + g.start_vec.y * g.start_vec.y)
+                                                    .sqrt()
+                                                    .max(1e-3);
+                                                let d1 = (cur.x * cur.x + cur.y * cur.y).sqrt();
+                                                let k = (d1 / d0).clamp(0.01, 100.0);
+                                                layer.transform.scale.write(
+                                                    time,
+                                                    Vec2::new(
+                                                        g.start_scale.x * k,
+                                                        g.start_scale.y * k,
+                                                    ),
+                                                );
+                                            }
+                                            GizmoHandle::Rotate => {
+                                                let a0 = g.start_vec.y.atan2(g.start_vec.x);
+                                                let a1 = cur.y.atan2(cur.x);
+                                                let delta = (a1 - a0).to_degrees();
+                                                layer
+                                                    .transform
+                                                    .rotation
+                                                    .write(time, g.start_rotation + delta);
+                                            }
+                                        }
+                                    }
+                                    self.frame_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    if response.drag_stopped() {
+                        self.gizmo = None;
+                    }
+                } else if response.dragged() {
+                    // Move the layer (writes a Position key when it is animated).
                     let delta = response.drag_delta();
                     if delta.length_sq() > 0.0 {
                         if let Some(id) = self.selected {
@@ -2084,6 +2322,81 @@ impl KinemaApp {
             return;
         }
         let kind = self.dialog;
+        if kind == Dialog::CompSettings {
+            let Some(mut draft) = self.comp_draft.clone() else {
+                self.dialog = Dialog::None;
+                return;
+            };
+            let mut open = true;
+            let mut action = None;
+            egui::Window::new("Comp Settings")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut draft.name);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Width");
+                        ui.add(egui::DragValue::new(&mut draft.width).range(1..=8192));
+                        ui.label("Height");
+                        ui.add(egui::DragValue::new(&mut draft.height).range(1..=8192));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Frame rate");
+                        ui.add(
+                            egui::DragValue::new(&mut draft.frame_rate)
+                                .range(1.0..=240.0)
+                                .speed(0.1),
+                        );
+                        ui.label("Duration (s)");
+                        ui.add(
+                            egui::DragValue::new(&mut draft.duration)
+                                .range(0.1..=3600.0)
+                                .speed(0.05),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Background");
+                        let mut c = draft.background;
+                        if ui.color_edit_button_rgba_unmultiplied(&mut c).changed() {
+                            draft.background = c;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("OK").clicked() {
+                            action = Some(true);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            action = Some(false);
+                        }
+                    });
+                });
+            self.comp_draft = Some(draft.clone());
+            if action == Some(true) {
+                self.begin_edit();
+                let c = self.project.comp_mut();
+                c.name = draft.name;
+                c.width = draft.width.clamp(1, 8192);
+                c.height = draft.height.clamp(1, 8192);
+                if draft.frame_rate.is_finite() && draft.frame_rate > 0.0 {
+                    c.frame_rate = draft.frame_rate;
+                }
+                if draft.duration.is_finite() && draft.duration > 0.0 {
+                    c.duration = draft.duration;
+                }
+                c.background = draft.background;
+                self.frame_dirty = true;
+                self.dialog = Dialog::None;
+                self.comp_draft = None;
+            } else if action == Some(false) || !open {
+                self.dialog = Dialog::None;
+                self.comp_draft = None;
+            }
+            return;
+        }
         let title = match kind {
             Dialog::Save => "Save Project As",
             Dialog::Open => "Open Project",
@@ -2092,7 +2405,7 @@ impl KinemaApp {
             Dialog::ExportVideo => "Export Video (MP4, needs ffmpeg)",
             Dialog::ExportWebm => "Export WebM with alpha (needs ffmpeg + VP9)",
             Dialog::AddImage => "Add Image (PNG/JPEG path)",
-            Dialog::None => return,
+            Dialog::None | Dialog::CompSettings => return,
         };
         let mut open = true;
         let mut path = std::mem::take(&mut self.path);
@@ -2131,7 +2444,7 @@ impl KinemaApp {
                             size: Property::new(Vec2::new(320.0, 240.0)),
                         });
                     }
-                    Dialog::None => {}
+                    Dialog::None | Dialog::CompSettings => {}
                 }
             }
             Some(false) => self.dialog = Dialog::None,
