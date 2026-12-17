@@ -16,5 +16,5 @@ egui.workspace = true
 eframe.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
-eframe = { workspace = true, features = ["android-game-activity"] }
+eframe = { workspace = true, features = ["android-native-activity"] }
 winit = "0.30"

@@ -75,9 +75,9 @@ rustup target add aarch64-linux-android
 cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release
 ```
 
-Then a small Gradle project with a `MainActivity` extending `GameActivity` (loading
-`kinema_app`) packages the APK. That wrapper project is the remaining Android piece; the
-Rust side already compiles for `aarch64-linux-android` up to the NDK C toolchain.
+The `android/` folder is a minimal Gradle project (NativeActivity, no Java) and
+`.github/workflows/android.yml` builds the APK on GitHub Actions (which has the SDK/NDK):
+push to `main` and download `kinema-debug-apk` from the run's artifacts.
 
 ## Roadmap
 
