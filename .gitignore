@@ -1,5 +1,6 @@
 /target
 /kinema-project.json
 *.kinema.json
-
 /dist
+*.mp4
+*.webm

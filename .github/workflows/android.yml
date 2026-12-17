@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -43,3 +46,13 @@ jobs:
         with:
           name: kinema-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
+
+      # A rolling "latest" release, refreshed on every push to main.
+      - name: Publish the latest APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          prerelease: true
+          body: "Debug APK built from ${{ github.sha }}."
+          files: android/app/build/outputs/apk/debug/*.apk
