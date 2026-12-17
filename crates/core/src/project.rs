@@ -198,6 +198,9 @@ pub struct Layer {
     pub masks: Vec<Mask>,
     #[serde(default)]
     pub effects: Vec<EffectInstance>,
+    /// Parent layer: this layer's transform is applied inside the parent's.
+    #[serde(default)]
+    pub parent: Option<Id>,
 }
 
 impl Layer {
@@ -254,6 +257,33 @@ impl Comp {
 
     pub fn layer_at(&self, time: f64, point: Vec2) -> Option<Id> {
         crate::render::hit_test(self, time, point)
+    }
+
+    /// Sets a layer's parent, refusing self-parenting and cycles.
+    pub fn set_parent(&mut self, id: Id, parent: Option<Id>) -> bool {
+        if Some(id) == parent {
+            return false;
+        }
+        // Walk up from the proposed parent: if we meet `id`, this would form a cycle.
+        let mut cur = parent;
+        let mut steps = 0;
+        while let Some(p) = cur {
+            if p == id {
+                return false;
+            }
+            steps += 1;
+            if steps > self.layers.len() {
+                return false; // a pre-existing cycle in loaded data: refuse rather than loop
+            }
+            cur = self.layer(p).and_then(|l| l.parent);
+        }
+        match self.layer_mut(id) {
+            Some(l) => {
+                l.parent = parent;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Moves a layer by `delta` in the drawing order (+1 = up/on top, -1 = down), clamped.
@@ -359,6 +389,7 @@ impl Project {
             enabled: true,
             masks: Vec::new(),
             effects: Vec::new(),
+            parent: None,
         };
         self.comp_mut().layers.push(layer);
         id

@@ -80,43 +80,99 @@ fn color(r: f32, g: f32, b: f32, a: f32) -> Color {
     Color::from_rgba(channel(r), channel(g), channel(b), channel(a)).unwrap_or(Color::BLACK)
 }
 
-#[derive(Clone, Copy)]
-struct Inverse {
-    anchor: Vec2,
-    position: Vec2,
-    inv_scale: Vec2,
-    rot_inv: Mat2,
+/// A 2D affine transform `p -> M*p + t`, the one matrix both drawing and picking use.
+#[derive(Clone, Copy, Debug)]
+pub struct Affine {
+    pub m: Mat2,
+    pub t: Vec2,
 }
 
-impl Inverse {
-    fn new(layer: &Layer, time: f64) -> Self {
+impl Affine {
+    pub const IDENTITY: Affine = Affine {
+        m: Mat2::IDENTITY,
+        t: Vec2::ZERO,
+    };
+
+    /// The layer's own transform at `time` (local space -> parent space).
+    pub fn local(layer: &Layer, time: f64) -> Self {
         let t = &layer.transform;
         let s = t.scale.at(time);
-        let mut sx = s.x / 100.0;
-        let mut sy = s.y / 100.0;
-        if sx.abs() < 1e-6 {
-            sx = if sx >= 0.0 { 1e-6 } else { -1e-6 };
-        }
-        if sy.abs() < 1e-6 {
-            sy = if sy >= 0.0 { 1e-6 } else { -1e-6 };
-        }
-        let rad = (-t.rotation.at(time)).to_radians();
-        let rot_inv = Mat2::from_angle(rad);
+        let rad = t.rotation.at(time).to_radians();
+        let (cosr, sinr) = (rad.cos(), rad.sin());
+        let (sx, sy) = (s.x / 100.0, s.y / 100.0);
+        let m = Mat2::from_cols(
+            glam::Vec2::new(cosr * sx, sinr * sx),
+            glam::Vec2::new(-sinr * sy, cosr * sy),
+        );
+        let anchor = t.anchor.at(time);
+        let pos = t.position.at(time);
+        let offset = m * glam::Vec2::new(anchor.x, anchor.y);
         Self {
-            anchor: t.anchor.at(time),
-            position: t.position.at(time),
-            inv_scale: Vec2::new(1.0 / sx, 1.0 / sy),
-            rot_inv,
+            m,
+            t: Vec2::new(pos.x - offset.x, pos.y - offset.y),
         }
     }
 
-    fn apply(&self, p: Vec2) -> Vec2 {
-        // p in comp space -> local space where shapes are centered at anchor
-        let d = glam::Vec2::new(p.x - self.position.x, p.y - self.position.y);
-        let r = self.rot_inv * d;
-        let local = glam::Vec2::new(r.x * self.inv_scale.x, r.y * self.inv_scale.y);
-        Vec2::new(local.x + self.anchor.x, local.y + self.anchor.y)
+    /// `self ∘ other`: apply `other` first, then `self`.
+    pub fn then(self, other: Affine) -> Affine {
+        let m = self.m * other.m;
+        let t =
+            self.m * glam::Vec2::new(other.t.x, other.t.y) + glam::Vec2::new(self.t.x, self.t.y);
+        Affine {
+            m,
+            t: Vec2::new(t.x, t.y),
+        }
     }
+
+    pub fn apply(&self, p: Vec2) -> Vec2 {
+        let v = self.m * glam::Vec2::new(p.x, p.y) + glam::Vec2::new(self.t.x, self.t.y);
+        Vec2::new(v.x, v.y)
+    }
+
+    /// The inverse, or None when the matrix is degenerate (zero scale) or not finite.
+    pub fn invert(&self) -> Option<Affine> {
+        let det = self.m.determinant();
+        if !det.is_finite() || det.abs() < 1e-9 {
+            return None;
+        }
+        let m = self.m.inverse();
+        let t = -(m * glam::Vec2::new(self.t.x, self.t.y));
+        Some(Affine {
+            m,
+            t: Vec2::new(t.x, t.y),
+        })
+    }
+
+    pub fn as_skia(&self) -> Transform {
+        Transform::from_row(
+            self.m.x_axis.x,
+            self.m.x_axis.y,
+            self.m.y_axis.x,
+            self.m.y_axis.y,
+            self.t.x,
+            self.t.y,
+        )
+    }
+}
+
+/// The layer's world matrix at `time`: its own transform inside its parents'.
+/// Cycles (only possible from hand-edited files) stop after the layer count.
+pub fn world_transform(comp: &Comp, layer: &Layer, time: f64) -> Affine {
+    let mut world = Affine::local(layer, time);
+    let mut cur = layer.parent;
+    let mut steps = 0;
+    while let Some(pid) = cur {
+        steps += 1;
+        if steps > comp.layers.len() {
+            break;
+        }
+        let Some(parent) = comp.layers.iter().find(|l| l.id == pid) else {
+            break;
+        };
+        world = Affine::local(parent, time).then(world);
+        cur = parent.parent;
+    }
+    world
 }
 
 fn coverage(kind: &LayerKind, local: Vec2, time: f64) -> f32 {
@@ -930,34 +986,16 @@ pub fn render(comp: &Comp, time: f64, opts: RenderOptions) -> Frame {
         if opacity <= 0.0 {
             continue;
         }
-        let t = &layer.transform;
-        let anchor = t.anchor.at(time);
-        let pos = t.position.at(time);
-        let scale_t = t.scale.at(time);
-        let rot_deg = t.rotation.at(time);
-        let sx = scale_t.x / 100.0;
-        let sy = scale_t.y / 100.0;
-        let rad = rot_deg.to_radians();
-        let cosr = rad.cos();
-        let sinr = rad.sin();
-        // Local -> comp is `pos + R*S*(local - anchor)`, i.e. matrix R*S with translation
-        // `pos - R*S*anchor`. This is the exact inverse of `Inverse::apply` used for hit-testing,
-        // so what is drawn and what is picked coincide also for anchor != 0 and negative scale.
-        // Preview scale is folded in directly (final = scale * comp) to avoid concat-order surprises.
-        let a = cosr * sx;
-        let b = sinr * sx;
-        let c = -sinr * sy;
-        let d = cosr * sy;
-        let e = pos.x - (a * anchor.x + c * anchor.y);
-        let f = pos.y - (b * anchor.x + d * anchor.y);
-        let transform = Transform::from_row(
-            a * scale,
-            b * scale,
-            c * scale,
-            d * scale,
-            e * scale,
-            f * scale,
-        );
+        // World matrix (own transform inside its parents'), preview scale folded in.
+        // The hit-test inverts this exact matrix, so pixels and picking always agree.
+        let world = world_transform(comp, layer, time);
+        let a = world.m.x_axis.x * scale;
+        let b = world.m.x_axis.y * scale;
+        let c = world.m.y_axis.x * scale;
+        let d = world.m.y_axis.y * scale;
+        let e = world.t.x * scale;
+        let f = world.t.y * scale;
+        let transform = Transform::from_row(a, b, c, d, e, f);
 
         let mut paint = Paint::default();
         let lc = layer.color.at(time);
@@ -1036,7 +1074,11 @@ pub fn hit_test(comp: &Comp, time: f64, point: Vec2) -> Option<crate::types::Id>
             if !(l.visible_at(time) && l.transform.opacity.at(time) > 0.0) {
                 return false;
             }
-            let local = Inverse::new(l, time).apply(point);
+            let world = world_transform(comp, l, time);
+            let Some(inv) = world.invert() else {
+                return false; // degenerate (zero scale) layers cover nothing
+            };
+            let local = inv.apply(point);
             coverage(&l.kind, local, time) > 0.0 && mask_allows(l, local, time)
         })
         .map(|l| l.id)

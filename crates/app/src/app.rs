@@ -55,6 +55,7 @@ enum Edit {
     Color([f32; 4]),
     TextContent(String),
     TextAlignSet(TextAlign),
+    Parent(Option<Id>),
     InOut(f64, f64),
     PathVertex(usize, BezierVertex),
     PathAddVertex,
@@ -850,6 +851,36 @@ impl KinemaApp {
                 ui.monospace(asset);
             });
         }
+        // Parenting: choose another layer whose transform this one follows.
+        let parent_name = layer
+            .parent
+            .and_then(|pid| self.project.comp().layer(pid))
+            .map(|l| l.name.clone());
+        let mut chosen: Option<Option<Id>> = None;
+        egui::ComboBox::from_label("Parent")
+            .selected_text(parent_name.unwrap_or_else(|| "None".to_string()))
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(layer.parent.is_none(), "None")
+                    .clicked()
+                {
+                    chosen = Some(None);
+                }
+                for other in self.project.comp().layers.iter() {
+                    if other.id == id {
+                        continue;
+                    }
+                    if ui
+                        .selectable_label(layer.parent == Some(other.id), &other.name)
+                        .clicked()
+                    {
+                        chosen = Some(Some(other.id));
+                    }
+                }
+            });
+        if let Some(p) = chosen {
+            edits.push(Edit::Parent(p));
+        }
         // Effects on this layer (linear stack, applied in order).
         ui.separator();
         ui.horizontal(|ui| {
@@ -1079,11 +1110,13 @@ impl KinemaApp {
         };
         let fx_adds = edits.iter().filter(|e| matches!(e, Edit::FxAdd(_))).count();
         let mut new_fx_ids: Vec<Id> = (0..fx_adds).map(|_| self.project.id()).collect();
+        let mut parent_edit: Option<Option<Id>> = None;
         let Some(layer) = self.project.comp_mut().layer_mut(id) else {
             return;
         };
         for e in edits {
             match e {
+                Edit::Parent(p) => parent_edit = Some(p),
                 Edit::Scalar(p, v) => match p {
                     Prop::Rotation => layer.transform.rotation.write(time, v),
                     Prop::Opacity => layer.transform.opacity.write(time, v),
@@ -1281,6 +1314,10 @@ impl KinemaApp {
                     }
                 },
             }
+        }
+        if let Some(p) = parent_edit {
+            // set_parent refuses cycles; nothing happens if it would loop.
+            self.project.comp_mut().set_parent(id, p);
         }
         self.frame_dirty = true;
     }

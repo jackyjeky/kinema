@@ -18,7 +18,7 @@ pub use project::{
 };
 pub use property::{Animatable, Interpolation, Key, Property};
 pub use render::default_font_path;
-pub use render::{render, Frame, RenderOptions};
+pub use render::{render, world_transform, Affine, Frame, RenderOptions};
 pub use types::{seconds_to_tick, tick_to_seconds, Id, Tick, Vec2, TICKS_PER_SECOND};
 
 #[cfg(test)]
@@ -81,6 +81,7 @@ mod tests {
             enabled: true,
             masks: Vec::new(),
             effects: Vec::new(),
+            parent: None,
         });
         c
     }
@@ -170,6 +171,7 @@ mod tests {
             enabled: true,
             masks: Vec::new(),
             effects: Vec::new(),
+            parent: None,
         });
         assert_eq!(
             c.layer_at(0.0, Vec2::new(50.0, 50.0)),
@@ -301,6 +303,7 @@ mod tests {
             enabled: true,
             masks: Vec::new(),
             effects: Vec::new(),
+            parent: None,
         });
         let f = render(&c, 0.0, RenderOptions::default());
         assert_eq!(f.pixel(50, 50), [0, 255, 0, 255], "inside the path rect");
@@ -446,6 +449,7 @@ mod tests {
             enabled: true,
             masks: Vec::new(),
             effects: Vec::new(),
+            parent: None,
         });
         let f = render(&c, 0.0, RenderOptions::default());
         let _ = std::fs::remove_file(&path);
@@ -481,6 +485,7 @@ mod tests {
             enabled: true,
             masks: Vec::new(),
             effects: Vec::new(),
+            parent: None,
         });
         let f = render(&c, 0.0, RenderOptions::default());
         let inked = (0..100_u32)
@@ -603,6 +608,7 @@ mod tests {
             enabled: true,
             masks: Vec::new(),
             effects: Vec::new(),
+            parent: None,
         });
         assert!(c.move_layer(id, 1), "the first layer goes up");
         assert_eq!(c.layers[1].id, id);
@@ -610,6 +616,68 @@ mod tests {
         assert!(c.move_layer(id, -1));
         assert_eq!(c.layers[0].id, id);
         assert!(!c.move_layer(999, 1), "unknown id");
+    }
+
+    #[test]
+    fn a_parent_carries_its_child_along_and_cycles_are_refused() {
+        let mut c = rect_comp(); // rect at 50,50
+        let child = c.layers[0].id;
+        // Parent: a layer at 10,10 with rotation 90.
+        c.layers.push(Layer {
+            id: 30,
+            name: "Parent".into(),
+            kind: LayerKind::Rect {
+                size: Property::new(Vec2::new(4.0, 4.0)),
+            },
+            color: Property::new([0.0, 0.0, 1.0, 1.0]),
+            transform: {
+                let mut t = Transform::at(Vec2::new(10.0, 10.0));
+                t.rotation = Property::new(90.0);
+                t
+            },
+            in_point: 0.0,
+            out_point: 5.0,
+            enabled: true,
+            masks: Vec::new(),
+            effects: Vec::new(),
+            parent: None,
+        });
+        assert!(c.set_parent(child, Some(30)));
+        // The child's origin (50,50) in parent space is rotated 90 deg -> (-50,50),
+        // then translated by the parent's position (10,10) -> (-40,60).
+        let world = world_transform(&c, c.layer(child).unwrap(), 0.0);
+        let centre = world.apply(Vec2::ZERO);
+        assert!(
+            (centre.x + 40.0).abs() < 1e-3 && (centre.y - 60.0).abs() < 1e-3,
+            "centre: {centre:?}"
+        );
+        // A point 10 right of the child origin ends 10 down in the world (+90 deg).
+        let right = world.apply(Vec2::new(10.0, 0.0));
+        assert!(
+            (right.x - centre.x).abs() < 1e-3 && (right.y - centre.y - 10.0).abs() < 1e-3,
+            "rotated child axis: {right:?} vs centre {centre:?}"
+        );
+        // Untangle for the pixel check: no parent rotation -> the child sits at (60,60).
+        c.layer_mut(30).unwrap().transform.rotation = Property::new(0.0);
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(60.0, 60.0)),
+            Some(child),
+            "picked where drawn"
+        );
+        assert_eq!(
+            c.layer_at(0.0, Vec2::new(45.0, 45.0)),
+            None,
+            "not at the old spot"
+        );
+        let f = render(&c, 0.0, RenderOptions::default());
+        assert_eq!(
+            f.pixel(60, 60),
+            [255, 0, 0, 255],
+            "drawn 10,10 from the parent origin"
+        );
+        // Cycles: child cannot parent itself or its parent.
+        assert!(!c.set_parent(child, Some(child)));
+        assert!(!c.set_parent(30, Some(child)), "would form a cycle");
     }
 
     #[test]
